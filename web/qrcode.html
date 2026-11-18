@@ -123,6 +123,12 @@
         <p class="card-desc">建議設定 0.08 mm 內部填充線距，可獲得高對比、易掃描的深色二維碼。</p>
       </div>
 
+      <div class="input-box" id="qrPresetBox" style="display:none; margin-bottom:14px;">
+        <label for="qrPresetSelect">30W 材質快速帶入</label>
+        <select id="qrPresetSelect" onchange="applyQRPreset(this.value)"><option value="">— 自訂參數 —</option></select>
+        <div id="qrPresetPills" style="display:flex; flex-wrap:wrap; gap:8px; margin-top:10px;"></div>
+      </div>
+
       <div class="control-grid">
         <div class="input-box">
           <label>內部填充線距 (mm，0=僅外框)</label>
@@ -135,6 +141,15 @@
         <div class="input-box">
           <label>雕刻速度</label>
           <input type="number" id="qrSpeed" value="450" min="80" max="3000" step="10">
+        </div>
+        <div class="input-box">
+          <label>頻率 (kHz，4–100)</label>
+          <input type="number" id="qrFreq" value="" min="4" max="100" step="1" placeholder="20">
+        </div>
+        <div class="input-box">
+          <label>填充 / 外框</label>
+          <label style="display:flex; align-items:center; gap:8px; font-size:14px; margin-top:6px;"><input type="checkbox" id="qrCross" checked style="width:20px; height:20px;"> X+Y 十字交叉掃描</label>
+          <label style="display:flex; align-items:center; gap:8px; font-size:14px; margin-top:6px;"><input type="checkbox" id="qrBorder" checked style="width:20px; height:20px;"> 外框邊界 (Border)</label>
         </div>
       </div>
 
@@ -218,12 +233,47 @@
           ecc: document.getElementById('qrECC').value,
           hatch_step_mm: parseFloat(document.getElementById('qrHatch').value) || 0,
           power_pct: parseFloat(document.getElementById('qrPower').value) || 35,
-          speed_word: parseInt(document.getElementById('qrSpeed').value, 10) || 450
+          speed_word: parseInt(document.getElementById('qrSpeed').value, 10) || 450,
+          freq_khz: parseFloat(document.getElementById('qrFreq').value) || 0,
+          cross_hatch: document.getElementById('qrCross').checked,
+          no_border: !document.getElementById('qrBorder').checked
         })
       });
       btn.disabled = false;
       btn.textContent = '⚡ 執行 QRCode 雷射打標 (F2)';
     }
+
+    // 30W 材質預設：選取後立即帶入 (尺寸 >= 5 mm 保留，否則 20 mm)
+    let qrPresets = [];
+    const qrEl = id => document.getElementById(id);
+    function applyQRPreset(key) {
+      const p = qrPresets.find(x => x.key === key);
+      if (p) {
+        if (!(parseFloat(qrEl('qrSizeMM').value) >= 5)) { qrEl('qrSizeMM').value = p.size_mm; refreshQR(); }
+        qrEl('qrPower').value = p.power_pct; qrEl('qrSpeed').value = p.speed_word; qrEl('qrFreq').value = p.freq_khz;
+        qrEl('qrHatch').value = p.hatch_step_mm; qrEl('qrCross').checked = p.cross_hatch !== false; qrEl('qrBorder').checked = !p.no_border;
+      }
+      markQRPreset(p ? key : '');
+    }
+    function markQRPreset(key) {
+      qrEl('qrPresetSelect').value = key;
+      document.querySelectorAll('#qrPresetPills button').forEach(b => { b.style.outline = b.dataset.key === key ? '2px solid var(--morandi-sage)' : ''; });
+    }
+    ['qrPower', 'qrSpeed', 'qrFreq', 'qrHatch', 'qrCross', 'qrBorder'].forEach(id => qrEl(id).addEventListener('input', () => {
+      const p = qrPresets.find(x => x.key === qrEl('qrPresetSelect').value); if (!p) return;
+      const same = +qrEl('qrPower').value === p.power_pct && +qrEl('qrSpeed').value === p.speed_word && +qrEl('qrFreq').value === p.freq_khz &&
+        +qrEl('qrHatch').value === p.hatch_step_mm && qrEl('qrCross').checked === (p.cross_hatch !== false) && qrEl('qrBorder').checked === !p.no_border;
+      if (!same) markQRPreset('');
+    }));
+    fetch('/api/presets').then(r => r.json()).then(j => {
+      if (!j.ok || !j.presets || !j.presets.length) return;
+      qrPresets = j.presets;
+      const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+      qrEl('qrPresetSelect').insertAdjacentHTML('beforeend', qrPresets.map(p => `<option value="${esc(p.key)}">${esc(p.label)} (${esc(p.summary)})</option>`).join(''));
+      qrEl('qrPresetPills').innerHTML = qrPresets.map(p =>
+        `<button type="button" class="btn btn-ghost" data-key="${esc(p.key)}" onclick="applyQRPreset('${esc(p.key)}')" style="text-align:left;">${esc(p.label)}<br><span style="font-family:var(--font-mono); font-size:12px; opacity:.75;">${esc(p.summary)}</span></button>`).join('');
+      qrEl('qrPresetBox').style.display = '';
+    }).catch(() => {});
 
     refreshQR();
   </script>

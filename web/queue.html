@@ -53,6 +53,14 @@
   .pchecks { grid-column: 1/-1; display: flex; gap: 18px; flex-wrap: wrap; margin-top: 2px; }
   .pchecks label { display: flex; align-items: center; gap: 8px; font-size: 14px; color: var(--text-secondary); cursor: pointer; }
   .pchecks input { width: 22px; height: 22px; }
+  .preset { margin-top: 10px; }
+  .preset > label { font-size: 12px; color: var(--text-muted); display: block; margin-bottom: 4px; }
+  .preset select { width: 100%; background: var(--bg-input); color: var(--text-primary); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); padding: 10px; font-size: 15px; }
+  .ppills { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+  .ppill { text-align: left; padding: 10px 12px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--bg-elevated); color: var(--text-primary); font-size: 14px; cursor: pointer; }
+  .ppill small { display: block; font-family: var(--font-mono); font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+  .ppill.on { border-color: var(--morandi-sage); background: var(--morandi-sage-soft); }
+  .tag.ptag { background: var(--morandi-sage-soft); color: #8EC2AE; }
   .pnote { grid-column: 1/-1; font-size: 12px; color: var(--text-muted); }
   .btn-batch { width: 100%; margin-top: 12px; min-height: 48px; border-radius: var(--radius-md); font-size: 15px; font-weight: 700; cursor: pointer; background: var(--morandi-blue-soft); color: var(--text-primary); border: 1px solid var(--morandi-blue); }
   .btn-batch:disabled { opacity: .45; cursor: not-allowed; }
@@ -142,7 +150,7 @@
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const S = { items: [], tab: 'pending', filter: '', sel: null, qr: null, preview: false, marking: false, hw: {}, checked: new Set() };
+const S = { items: [], tab: 'pending', filter: '', sel: null, qr: null, preview: false, marking: false, hw: {}, checked: new Set(), presets: [] };
 const STATUS_TXT = { pending: '待打標', active: '作業中', done: '已完成', failed: '失敗' };
 try { $('autoNext').checked = localStorage.getItem('jhs_autonext') !== '0'; } catch (e) {}
 $('autoNext').onchange = () => { try { localStorage.setItem('jhs_autonext', $('autoNext').checked ? '1' : '0'); } catch (e) {} };
@@ -197,7 +205,7 @@ function renderList() {
       <div class="row"><span class="lot">${esc(it.lot_name)}</span><span class="badge b-${it.status}">${STATUS_TXT[it.status] || it.status}</span></div>
       <div class="prod">${esc(it.product_name)}</div>
       <div class="cust">${esc(it.customer_name) || '—'}</div>
-      <div style="margin-top:8px">${it.material ? `<span class="tag">${esc(it.material)}</span>` : ''}${it.params_customized ? `<span class="pbadge" title="已綁定自訂參數">${esc(paramBadge(it))}</span>` : `<span class="tag">${esc(it.size_mm)} mm</span>`}</div>
+      <div style="margin-top:8px">${it.material ? `<span class="tag">${esc(it.material)}</span>` : ''}${presetLabel(it.material_preset) ? `<span class="tag ptag">${esc(presetLabel(it.material_preset))}</span>` : ''}${it.params_customized ? `<span class="pbadge" title="已綁定自訂參數">${esc(paramBadge(it))}</span>` : `<span class="tag">${esc(it.size_mm)} mm</span>`}</div>
       </div></div>
       ${it.last_error ? `<div style="color:#E29494;font-size:13px;margin-top:6px">⚠ ${esc(it.last_error)}</div>` : ''}
       <div class="url">${esc(it.trace_url)}</div>
@@ -273,9 +281,41 @@ function renderMark(it) {
   bindParams();
   psum(); renderPreviewBtn();
 }
+const presetLabel = k => { const p = S.presets.find(x => x.key === k); return p ? p.label : ''; };
+function presetBlock(cur) {
+  if (!S.presets.length) return '';
+  return `<div class="preset"><label for="materialPresetSelect">材質預設參數 (30W 專用)</label>
+      <select id="materialPresetSelect" onchange="applyPreset(this.value)"><option value="">— 自訂參數 —</option>${S.presets.map(p =>
+        `<option value="${esc(p.key)}" ${p.key === cur ? 'selected' : ''}>${esc(p.label)} (${esc(p.summary)})</option>`).join('')}</select>
+      <div class="ppills">${S.presets.map(p => `<button type="button" class="ppill ${p.key === cur ? 'on' : ''}" data-key="${esc(p.key)}" onclick="applyPreset('${esc(p.key)}')">${esc(p.label)}<small>${esc(p.summary)}</small></button>`).join('')}</div></div>`;
+}
+// 選擇材質預設：立即帶入表單 (尺寸 >= 5 mm 保留，否則 20 mm)；之後批次套用 / 打標即使用這組值
+function applyPreset(key) {
+  const p = S.presets.find(x => x.key === key);
+  if (p && $('pSize')) {
+    if (!(+$('pSize').value >= 5)) $('pSize').value = p.size_mm;
+    $('pPow').value = p.power_pct; $('pSpd').value = p.speed_word; $('pFreq').value = p.freq_khz; $('pHat').value = p.hatch_step_mm;
+    $('pX').checked = p.cross_hatch !== false; $('pB').checked = !p.no_border;
+    toast(`已帶入「${p.label}」參數`, 'ok');
+  }
+  markPreset(p ? key : '');
+  paramsChanged();
+}
+function markPreset(key) {
+  const sel = $('materialPresetSelect'); if (sel) sel.value = key;
+  document.querySelectorAll('.ppill').forEach(b => b.classList.toggle('on', b.dataset.key === key));
+}
+// 手動改值後若已不符合所選預設 → 回到「自訂參數」
+function syncPreset() {
+  const sel = $('materialPresetSelect'); if (!sel || !sel.value) return;
+  const p = S.presets.find(x => x.key === sel.value), f = params();
+  if (!p || f.power_pct !== p.power_pct || f.speed_word !== p.speed_word || f.freq_khz !== p.freq_khz || f.hatch_step_mm !== p.hatch_step_mm ||
+      f.cross_hatch !== (p.cross_hatch !== false) || f.no_border !== !!p.no_border) markPreset('');
+}
 function paramsPanel(it, open) {
   const v = x => esc(x == null ? '' : x);
   return `<details class="params" id="pDetails" ${open ? 'open' : ''}><summary>雷射參數：<span id="psum"></span>（點擊調整）${it.params_customized ? ' <span class="pbadge">已綁定</span>' : ''}</summary>
+      ${presetBlock(it.material_preset || '')}
       <div class="pgrid">
         <div><label>尺寸 (mm)</label><input type="number" id="pSize" step="0.5" min="1" max="95" value="${v(it.size_mm)}"></div>
         <div><label>功率 (%)</label><input type="number" id="pPow" step="1" min="1" max="100" value="${v(it.power_pct)}"></div>
@@ -297,7 +337,8 @@ function bindParams() {
 const psum = () => { if ($('psum')) $('psum').textContent = `${$('pSize').value} mm · ${$('pPow').value}% · ${$('pSpd').value} · ${+$('pHat').value > 0 ? $('pHat').value + ' mm ' + ($('pX').checked ? 'X+Y' : 'X') : '僅外框'}${$('pB').checked ? '' : ' · 無框'}`; };
 function params() {
   return { size_mm: +$('pSize').value, power_pct: +$('pPow').value, speed_word: +$('pSpd').value, hatch_step_mm: +$('pHat').value,
-    freq_khz: +$('pFreq').value || 0, cross_hatch: $('pX').checked, no_border: !$('pB').checked };
+    freq_khz: +$('pFreq').value || 0, cross_hatch: $('pX').checked, no_border: !$('pB').checked,
+    ...(($('materialPresetSelect') || {}).value ? { material_preset: $('materialPresetSelect').value } : {}) };
 }
 async function applyBatch() {
   const ids = [...S.checked]; if (!ids.length || !$('pSize')) return;
@@ -313,7 +354,7 @@ async function applyBatch() {
 }
 let pTimer;
 function paramsChanged() {
-  psum(); clearTimeout(pTimer);
+  syncPreset(); psum(); clearTimeout(pTimer);
   pTimer = setTimeout(async () => {
     const it = S.items.find(i => i.id === S.sel); if (!it) return;
     const p = params(); if (!(p.size_mm >= 1 && p.size_mm <= 95)) return;
@@ -366,7 +407,11 @@ async function requeue(id) { const j = await api('/api/queue/status', { id, stat
 async function del(id) { if (!confirm('確定刪除此筆？')) return; await api('/api/queue/status', { id, action: 'delete' }); refresh(); }
 async function clearDone() { if (!confirm('清除所有已完成項目？')) return; const j = await api('/api/queue/clear-done', {}); toast(`已清除 ${j.removed || 0} 筆`); refresh(); }
 
-refresh(); setInterval(refresh, 5000);
+async function loadPresets() {
+  const j = await api('/api/presets').catch(() => null);
+  if (j && j.ok) S.presets = j.presets || [];
+}
+loadPresets().finally(() => { refresh(); setInterval(refresh, 5000); });
 </script>
 </body>
 </html>

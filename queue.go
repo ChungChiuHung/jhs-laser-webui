@@ -37,6 +37,7 @@ type QueueItem struct {
 	NoBorder     *bool   `json:"no_border,omitempty"`   // nil = 預設 false (刻外框)
 	// ParamsCustomized：操作員已在此項目綁定自訂參數 (批次套用 / 打標前調整)；Odoo 重新派送不會覆蓋
 	ParamsCustomized bool   `json:"params_customized"`
+	MaterialPreset   string `json:"material_preset,omitempty"` // 目前參數對應的官方材質預設 key (參數被改動後清除)
 	CreatedAt        string `json:"created_at"`
 	MarkedAt         string `json:"marked_at,omitempty"`
 	LastError        string `json:"last_error,omitempty"`
@@ -55,27 +56,7 @@ func validStatus(s string) bool {
 	return s == stPending || s == stActive || s == stDone || s == stFailed
 }
 
-// ===== 材質參數預設集 =====
-
-type laserPreset struct {
-	PowerPct    float64
-	SpeedWord   uint16
-	HatchStepMM float64
-}
-
-func materialPreset(material string) laserPreset {
-	m := strings.ToUpper(strings.TrimSpace(material))
-	switch {
-	case strings.Contains(m, "SUS"), strings.Contains(m, "不鏽鋼"), strings.Contains(m, "不锈钢"), strings.Contains(m, "STAINLESS"):
-		return laserPreset{80, 800, 0.03}
-	case strings.HasPrefix(m, "AL"), strings.Contains(m, "ALUM"), strings.HasPrefix(m, "A6"), strings.HasPrefix(m, "A7"), strings.Contains(m, "鋁"), strings.Contains(m, "铝"):
-		return laserPreset{60, 1000, qrDefaultHatchMM} // 硬質陽極鋁：X + Y 交叉填充 0.08 mm
-	case strings.Contains(m, "銅"), strings.Contains(m, "铜"), strings.HasPrefix(m, "CU"), strings.Contains(m, "BRASS"):
-		return laserPreset{90, 600, 0.03}
-	default:
-		return laserPreset{70, 900, qrDefaultHatchMM}
-	}
-}
+// ===== 材質參數預設集：見 presets.go (30W 光纖雷射官方預設 + 相容別名) =====
 
 // ===== 佇列儲存 (JSON 持久化 + RWMutex) =====
 
@@ -199,6 +180,11 @@ func (s *QueueStore) Enqueue(in []QueueItem) (enqueued int, totalPending int, er
 					ex.HatchStepMM = n.HatchStepMM
 				}
 			}
+			if ex.MaterialPreset != "" {
+				if cur, ok := presetByKey(ex.MaterialPreset); !ok || !presetMatches(ex, cur) {
+					ex.MaterialPreset = ""
+				}
+			}
 			if ex.Status == stDone || ex.Status == stFailed {
 				// 重刻：重置為 pending 並移到佇列尾端
 				ex.Status = stPending
@@ -217,9 +203,9 @@ func (s *QueueStore) Enqueue(in []QueueItem) (enqueued int, totalPending int, er
 		n.ParamsCustomized = false
 		n.CreatedAt = now
 		n.MarkedAt, n.LastError = "", ""
-		p := materialPreset(n.Material)
+		p := enqueueDefaults(n.Material, n.Surface)
 		if n.SizeMM <= 0 {
-			n.SizeMM = 12.0
+			n.SizeMM = 12.0 // 依工件尺寸；材質預設不改尺寸
 		}
 		if n.PowerPct <= 0 {
 			n.PowerPct = p.PowerPct
@@ -229,6 +215,13 @@ func (s *QueueStore) Enqueue(in []QueueItem) (enqueued int, totalPending int, er
 		}
 		if n.HatchStepMM <= 0 {
 			n.HatchStepMM = p.HatchStepMM
+		}
+		if n.FreqKHz <= 0 {
+			n.FreqKHz = p.FreqKHz
+		}
+		n.MaterialPreset = ""
+		if p.Key != "" && presetMatches(&n, p) {
+			n.MaterialPreset = p.Key
 		}
 		cp := n
 		s.items = append(s.items, &cp)
@@ -335,16 +328,27 @@ type queueParams struct {
 	HatchStepMM *float64 `json:"hatch_step_mm"`
 	CrossHatch  *bool    `json:"cross_hatch"`
 	NoBorder    *bool    `json:"no_border"`
+	// MaterialPreset 官方材質預設 key / 別名：未明確指定的欄位由預設帶入 (尺寸僅在 < 5 mm 時帶入 20)
+	MaterialPreset *string `json:"material_preset"`
+	Material       *string `json:"material"` // 選填：更新項目的材質標籤
 }
 
 func (p queueParams) empty() bool {
 	return p.SizeMM == nil && p.PowerPct == nil && p.SpeedWord == nil && p.FreqKHz == nil &&
-		p.HatchStepMM == nil && p.CrossHatch == nil && p.NoBorder == nil
+		p.HatchStepMM == nil && p.CrossHatch == nil && p.NoBorder == nil && p.MaterialPreset == nil && p.Material == nil
 }
 
 // validate：size_mm 1..95、power_pct 1..100、speed_word 1..65535 整數、freq_khz 0 (= 20 kHz) 或 4..100、hatch_step_mm >= 0
 func (p queueParams) validate() error {
 	bad := func(name string, v float64) error { return fmt.Errorf("%s 超出範圍: %v", name, v) }
+	if v := p.MaterialPreset; v != nil && strings.TrimSpace(*v) != "" {
+		if _, ok := presetByKey(*v); !ok {
+			return fmt.Errorf("未知的 material_preset: %q (可用: al_hard_anodized / ss_mirror / ss_matte)", *v)
+		}
+	}
+	if v := p.Material; v != nil && len([]rune(strings.TrimSpace(*v))) > 64 {
+		return fmt.Errorf("material 標籤過長 (最多 64 字)")
+	}
 	if v := p.SizeMM; v != nil && !(*v >= 1 && *v <= 95) {
 		return bad("size_mm (1..95)", *v)
 	}
@@ -366,6 +370,38 @@ func (p queueParams) validate() error {
 // apply 寫入有指定的欄位；回傳是否有任何值改變
 func (p queueParams) apply(it *QueueItem) bool {
 	before := *it
+	var preset *MaterialPreset
+	if p.MaterialPreset != nil {
+		if pr, ok := presetByKey(*p.MaterialPreset); ok {
+			preset = &pr
+			// 明確指定的值優先；其餘由材質預設帶入
+			if p.SizeMM == nil && it.SizeMM < presetKeepSizeMin {
+				p.SizeMM = &pr.SizeMM
+			}
+			if p.PowerPct == nil {
+				p.PowerPct = &pr.PowerPct
+			}
+			if p.SpeedWord == nil {
+				v := float64(pr.SpeedWord)
+				p.SpeedWord = &v
+			}
+			if p.FreqKHz == nil {
+				p.FreqKHz = &pr.FreqKHz
+			}
+			if p.HatchStepMM == nil {
+				p.HatchStepMM = &pr.HatchStepMM
+			}
+			if p.CrossHatch == nil {
+				p.CrossHatch = &pr.CrossHatch
+			}
+			if p.NoBorder == nil {
+				p.NoBorder = &pr.NoBorder
+			}
+		}
+	}
+	if p.Material != nil {
+		it.Material = strings.TrimSpace(*p.Material)
+	}
 	if p.SizeMM != nil {
 		it.SizeMM = *p.SizeMM
 	}
@@ -399,7 +435,19 @@ func (p queueParams) apply(it *QueueItem) bool {
 		}
 		return av == bv
 	}
+	switch {
+	case preset != nil:
+		it.MaterialPreset = preset.Key
+	case p.MaterialPreset != nil: // 明確傳空字串 = 自訂
+		it.MaterialPreset = ""
+	}
+	if it.MaterialPreset != "" {
+		if cur, ok := presetByKey(it.MaterialPreset); !ok || !presetMatches(it, cur) {
+			it.MaterialPreset = "" // 參數已偏離預設 → 標記為自訂
+		}
+	}
 	return before.SizeMM != it.SizeMM || before.PowerPct != it.PowerPct || before.SpeedWord != it.SpeedWord ||
+		before.Material != it.Material || before.MaterialPreset != it.MaterialPreset ||
 		before.FreqKHz != it.FreqKHz || before.HatchStepMM != it.HatchStepMM ||
 		!boolEq(before.CrossHatch, it.CrossHatch, true) || !boolEq(before.NoBorder, it.NoBorder, false)
 }
@@ -635,6 +683,12 @@ func registerQueueRoutes(mux *http.ServeMux, ctl LaserController, store *QueueSt
 		})
 	}))
 
+	// 30W 材質預設參數清單 (前端選單 / 外部整合)
+	mux.HandleFunc("/api/presets", withCORS(http.MethodGet, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"ok": true, "laser": presetLaserModel, "keep_size_min_mm": presetKeepSizeMin,
+			"presets": materialPresets, "aliases": materialAliases})
+	}))
+
 	mux.HandleFunc("/api/queue/enqueue", withCORS(http.MethodPost, func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Items []QueueItem `json:"items"`
@@ -731,6 +785,7 @@ func registerQueueRoutes(mux *http.ServeMux, ctl LaserController, store *QueueSt
 			FreqKHz     float64  `json:"freq_khz"`
 			CrossHatch  *bool    `json:"cross_hatch"`
 			NoBorder    *bool    `json:"no_border"`
+			Preset      string   `json:"material_preset"`
 			AutoNext    bool     `json:"auto_next"`
 		}
 		if !decodeBody(w, r, &req) {
@@ -747,6 +802,9 @@ func registerQueueRoutes(mux *http.ServeMux, ctl LaserController, store *QueueSt
 		ov.SizeMM, ov.PowerPct, ov.FreqKHz, ov.HatchStepMM = nz(req.SizeMM), nz(req.PowerPct), nz(req.FreqKHz), req.HatchStepMM
 		ov.SpeedWord = nz(float64(req.SpeedWord))
 		ov.CrossHatch, ov.NoBorder = req.CrossHatch, req.NoBorder
+		if strings.TrimSpace(req.Preset) != "" {
+			ov.MaterialPreset = &req.Preset
+		}
 		if err := ov.validate(); err != nil {
 			writeErr(w, 400, err)
 			return

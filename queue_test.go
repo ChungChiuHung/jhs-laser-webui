@@ -74,7 +74,8 @@ func TestEnqueueIdempotentAndPresets(t *testing.T) {
 	q := getQueue(t, srv)
 	items := q["items"].([]any)
 	first := items[0].(map[string]any)
-	if first["product_name"] != "NEW" || first["power_pct"].(float64) != 80 || first["speed_word"].(float64) != 800 || first["hatch_step_mm"].(float64) != 0.03 || first["size_mm"].(float64) != 12 {
+	if first["product_name"] != "NEW" || first["power_pct"].(float64) != 55 || first["speed_word"].(float64) != 380 || first["hatch_step_mm"].(float64) != 0.04 ||
+		first["freq_khz"].(float64) != 45 || first["material_preset"] != "ss_matte" || first["size_mm"].(float64) != 12 {
 		t.Fatalf("preset/update wrong: %v", first)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "data", "queue.json")); err != nil {
@@ -305,7 +306,7 @@ func TestQueueMarkUsesBoundParams(t *testing.T) {
 	post(t, srv, "/api/queue/enqueue", map[string]any{"items": []any{sample("c", "LOT-C", "AL")}})
 	post(t, srv, "/api/queue/mark", map[string]any{"id": "c"})
 	m = ctl.marks[len(ctl.marks)-1]
-	if m.SizeMM != 12 || m.PowerPct != 60 || m.HatchStepMM != 0.08 || m.CrossHatch != nil || m.NoBorder {
+	if m.SizeMM != 12 || m.PowerPct != 65 || m.SpeedWord != 450 || m.FreqKHz != 25 || m.HatchStepMM != 0.08 || m.CrossHatch != nil || m.NoBorder {
 		t.Fatalf("default item used %+v", m)
 	}
 	// 明確 hatch_step_mm = 0 → 僅外框
@@ -313,5 +314,103 @@ func TestQueueMarkUsesBoundParams(t *testing.T) {
 	post(t, srv, "/api/queue/mark", map[string]any{"id": "d", "hatch_step_mm": 0})
 	if m = ctl.marks[len(ctl.marks)-1]; m.HatchStepMM != 0 {
 		t.Fatalf("explicit hatch 0 ignored: %+v", m)
+	}
+}
+
+// 30W 官方材質預設：數值、別名、Odoo 材質 / 表面推定
+func TestMaterialPresets30W(t *testing.T) {
+	want := map[string]MaterialPreset{
+		"al_hard_anodized": {SizeMM: 20, PowerPct: 65, SpeedWord: 450, FreqKHz: 25, HatchStepMM: 0.08, CrossHatch: true},
+		"ss_mirror":        {SizeMM: 20, PowerPct: 75, SpeedWord: 250, FreqKHz: 25, HatchStepMM: 0.04, CrossHatch: true},
+		"ss_matte":         {SizeMM: 20, PowerPct: 55, SpeedWord: 380, FreqKHz: 45, HatchStepMM: 0.04, CrossHatch: true},
+	}
+	if len(materialPresets) != 3 {
+		t.Fatalf("want 3 presets, got %d", len(materialPresets))
+	}
+	for k, w := range want {
+		p, ok := presetByKey(k)
+		if !ok || p.SizeMM != w.SizeMM || p.PowerPct != w.PowerPct || p.SpeedWord != w.SpeedWord || p.FreqKHz != w.FreqKHz ||
+			p.HatchStepMM != w.HatchStepMM || p.CrossHatch != w.CrossHatch || p.NoBorder != w.NoBorder || p.Label == "" {
+			t.Fatalf("%s = %+v", k, p)
+		}
+		if err := (queueParams{FreqKHz: &p.FreqKHz, PowerPct: &p.PowerPct, SizeMM: &p.SizeMM}).validate(); err != nil {
+			t.Fatalf("%s values must pass validation: %v", k, err)
+		}
+	}
+	if p, _ := presetByKey("al_hard_anodized"); p.Summary != "65% | S:450 | 25kHz | 0.08mm | X+Y" {
+		t.Fatalf("summary = %q", p.Summary)
+	}
+	for alias, key := range map[string]string{"aluminum": "al_hard_anodized", "鋁": "al_hard_anodized", "Aluminium": "al_hard_anodized",
+		"stainless": "ss_matte", "不鏽鋼": "ss_matte", "stainless_mirror": "ss_mirror", "Stainless-Mirror": "ss_mirror", "不鏽鋼亮面": "ss_mirror", " SS_MATTE ": "ss_matte"} {
+		if p, ok := presetByKey(alias); !ok || p.Key != key {
+			t.Fatalf("alias %q -> %q, want %q", alias, p.Key, key)
+		}
+	}
+	if _, ok := presetByKey("copper"); ok {
+		t.Fatal("copper has no official 30W preset")
+	}
+	for _, c := range []struct{ mat, surf, key string }{
+		{"SUS304", "鈍化", "ss_matte"}, {"SUS316L", "鏡面拋光", "ss_mirror"}, {"SUS304 #8", "", "ss_mirror"}, {"不鏽鋼 毛絲", "", "ss_matte"},
+		{"AL6061 硬陽", "", "al_hard_anodized"}, {"A7075", "硬質陽極", "al_hard_anodized"}, {"鋁合金", "", "al_hard_anodized"}, {"PTFE", "", ""}, {"C1100 銅", "", ""},
+	} {
+		p, _ := materialDefaultParams(c.mat, c.surf)
+		if p.Key != c.key {
+			t.Fatalf("materialDefaultParams(%q,%q) = %q, want %q", c.mat, c.surf, p.Key, c.key)
+		}
+	}
+	if cu := enqueueDefaults("C1100 銅", ""); cu.PowerPct != 90 || cu.Key != "" {
+		t.Fatalf("copper legacy default: %+v", cu)
+	}
+}
+
+func TestPresetsAPIAndBatchPreset(t *testing.T) {
+	srv, _, _ := newRecServer(t)
+	resp, err := http.Get(srv.URL + "/api/presets")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pl struct {
+		OK      bool             `json:"ok"`
+		Laser   string           `json:"laser"`
+		Presets []MaterialPreset `json:"presets"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&pl)
+	resp.Body.Close()
+	if !pl.OK || len(pl.Presets) != 3 || pl.Presets[0].Key != "al_hard_anodized" || pl.Presets[2].FreqKHz != 45 || pl.Laser == "" {
+		t.Fatalf("/api/presets = %+v", pl)
+	}
+
+	small := sample("b", "LOT-B", "PTFE")
+	small["size_mm"] = 3
+	post(t, srv, "/api/queue/enqueue", map[string]any{"items": []any{sample("a", "LOT-A", "PTFE"), small, sample("c", "LOT-C", "PTFE")}})
+	// 只給 material_preset：其餘由預設帶入；尺寸 12 (>= 5) 保留、3 mm → 20；material 標籤選填
+	r := post(t, srv, "/api/queue/batch-params", map[string]any{"ids": []string{"a", "b"}, "material_preset": "ss_mirror", "material": "SUS304 鏡面"})
+	if r["ok"] != true || r["updated"].(float64) != 2 {
+		t.Fatalf("batch preset: %v", r)
+	}
+	a, b := itemByID(t, srv, "a"), itemByID(t, srv, "b")
+	for _, m := range []map[string]any{a, b} {
+		if m["power_pct"].(float64) != 75 || m["speed_word"].(float64) != 250 || m["freq_khz"].(float64) != 25 || m["hatch_step_mm"].(float64) != 0.04 ||
+			m["cross_hatch"] != true || m["no_border"] != false || m["material_preset"] != "ss_mirror" || m["material"] != "SUS304 鏡面" || m["params_customized"] != true {
+			t.Fatalf("preset not applied: %v", m)
+		}
+	}
+	if a["size_mm"].(float64) != 12 || b["size_mm"].(float64) != 20 {
+		t.Fatalf("size rule: a=%v b=%v", a["size_mm"], b["size_mm"])
+	}
+	// 預設 + 明確覆寫：覆寫優先，偏離預設 → material_preset 清除
+	post(t, srv, "/api/queue/batch-params", map[string]any{"ids": []string{"c"}, "material_preset": "aluminum", "power_pct": 50, "size_mm": 18})
+	if c := itemByID(t, srv, "c"); c["power_pct"].(float64) != 50 || c["speed_word"].(float64) != 450 || c["freq_khz"].(float64) != 25 ||
+		c["size_mm"].(float64) != 18 || c["material_preset"] != nil || c["material"] != "PTFE" {
+		t.Fatalf("override: %v", c)
+	}
+	// 未知預設 → 400 且不變更
+	if r := post(t, srv, "/api/queue/batch-params", map[string]any{"ids": []string{"a"}, "material_preset": "titanium"}); r["_code"].(float64) != 400 {
+		t.Fatalf("unknown preset: %v", r)
+	}
+	// 之後手動改功率 → 預設標記清除
+	post(t, srv, "/api/queue/batch-params", map[string]any{"ids": []string{"a"}, "power_pct": 70})
+	if m := itemByID(t, srv, "a"); m["material_preset"] != nil || m["speed_word"].(float64) != 250 {
+		t.Fatalf("manual edit must clear preset label: %v", m)
 	}
 }
