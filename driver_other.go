@@ -4,7 +4,10 @@ package main
 
 import (
 "fmt"
+"log"
+"os"
 "runtime"
+"strings"
 "sync"
 "time"
 )
@@ -18,7 +21,27 @@ outPort    uint16
 previewEnd int64
 }
 
+// NewLaserController 選擇驅動 (環境變數 LASER_DRIVER)：
+//   - "sim"：一律模擬模式
+//   - "usb"：一律使用 Linux usbfs 原生驅動 (控制卡不在時 GetStatus 回報 Connected=false)
+//   - 其他 / 未設定 (auto)：偵測到 9588:9899 且可讀寫開啟時使用 usbfs 驅動，否則模擬模式
 func NewLaserController(ezcadDir string) LaserController {
+switch strings.ToLower(strings.TrimSpace(os.Getenv("LASER_DRIVER"))) {
+case "sim", "simulation":
+return newSimulatedDriver()
+case "usb":
+log.Printf("[laser] LASER_DRIVER=usb → Linux usbfs USBLMCV4 驅動")
+return newUsbLmcDriver(ezcadDir)
+}
+if usbLMCAvailable() {
+log.Printf("[laser] 偵測到 BJJCZ USBLMCV4 (9588:9899) → Linux usbfs 驅動")
+return newUsbLmcDriver(ezcadDir)
+}
+log.Printf("[laser] 未偵測到可存取的 USBLMCV4 控制卡 → 模擬模式")
+return newSimulatedDriver()
+}
+
+func newSimulatedDriver() *SimulatedJczDriver {
 return &SimulatedJczDriver{
 galvoX:  32768,
 galvoY:  32768,

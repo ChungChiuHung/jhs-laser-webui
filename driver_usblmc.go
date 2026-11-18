@@ -1,0 +1,1290 @@
+//go:build !windows
+
+package main
+
+// BJJCZ USBLMCV4 (VID 0x9588 / PID 0x9899) 原生 Linux usbfs 驅動 (純 Go，CGO_ENABLED=0)。
+//
+// 協定：只使用 12-byte 直接指令 (對應 LMCMIO.dll MIO_Cmd)：
+//   6 × uint16 LE {cmd, p1, p2, p3, p4, p5} → Bulk OUT EP 0x02，
+//   回應 8 bytes (4 × uint16 LE) ← Bulk IN EP 0x88，依序填入 tagResult v0..v3。
+//   每個回應的第 4 個 word (v3) 是控制卡狀態字 (就緒 = 0x0220)。
+//
+// 不送 3072-byte 清單封包 / opExecuteList(0x0005)：
+//   LMCMIO.dll 的 MIO_WriteCmdBuf (0x100023C0) 是經 IOCTL 0x99982018 交給 Windows .sys 驅動處理，
+//   直接把 3072 bytes bulk 寫到 EP 0x01/0x02 再 ExecuteList 會讓控制卡卡在 0x0226，之後 GotoXY 全部無效。
+//   0x0226 以 opReset(0x0003) + opResetList(0x0012) 清回 0x0220 (MIO_Reset 0x10001670 反組譯)。
+//   振鏡移動、紅光預覽、雕刻全部改由主機端逐點送 opGotoXY(0x000d) 插值完成。
+//
+// 每次操作都在 d.mu 內開啟 → claim → 釋放 → 關閉 /dev/bus/usb/BBB/DDD，與 driver_windows.go 的
+// Open/Close 生命週期一致，多個 container 不會長期鎖住同一張控制卡。
+//
+// 安全鎖：實體出光 (ExecuteLaserMark / ExecuteQRCodeMark / ExecuteVectorMark) 預設拒絕，
+// 必須設定環境變數 LASER_USB_ALLOW_EMISSION=1 才會送出 EnableLaser / MO 開啟 / LaserSignalOn。
+// 狀態讀取、紅光預覽、振鏡移動、IO 輸出不受此鎖限制 (這些路徑從不送 0x0004 / 0x000f / 0x0033)。
+
+import (
+	"bufio"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+const (
+	lmcVID       = 0x9588
+	lmcPID       = 0x9899
+	lmcEpOut     = 0x02
+	lmcEpIn      = 0x88
+	lmcInterface = 0
+
+	lmcCmdTimeoutMs = 1000
+	lmcClaimWait    = 1500 * time.Millisecond
+
+	lmcReadyState = 0x0220 // 閒置 / 就緒狀態字
+	lmcCenter     = 0x8000
+
+	// 12-byte 直接指令 opcode (LMCMIO.dll 反組譯 + 實機驗證)
+	opGetState          = 0x0000
+	opDisableLaser      = 0x0002
+	opReset             = 0x0003 // 清除 0x0226 → 0x0220
+	opEnableLaser       = 0x0004
+	opSetPwmPulseWidth  = 0x0006
+	opGetVersion        = 0x0007
+	opGetSerialNo       = 0x0009
+	opGetListStatus     = 0x000a
+	opGetPositionXY     = 0x000c
+	opGotoXY            = 0x000d
+	opLaserSignalOff    = 0x000e
+	opLaserSignalOn     = 0x000f
+	opResetList         = 0x0012
+	opSetControlMode    = 0x0016
+	opSetDelayMode      = 0x0017
+	opSetMaxPolyDelay   = 0x0018
+	opSetFirstPulseKill = 0x001a
+	opSetLaserMode      = 0x001b
+	opSetTiming         = 0x001c
+	opSetStandby        = 0x001d
+	opSetPwmHalfPeriod  = 0x001e
+	opStopExecute       = 0x001f
+	opWritePort         = 0x0021
+	opWriteAnalogPort1  = 0x0022
+	opReadPort          = 0x0025
+	opIPGOpenMO         = 0x0033
+	opSetFpkParam       = 0x0062
+	opGetChipID         = 0x0066
+	opForbiddenExecList = 0x0005 // 禁止送出 (會鎖死在 0x0226)，僅供測試檢查
+
+	outPortIdle     = 0x0010 // Out4 閒置
+	outPortRedLight = 0x0110 // Out4 + 紅光
+
+	envAllowEmission = "LASER_USB_ALLOW_EMISSION"
+)
+
+var errLMCNotFound = errors.New("未偵測到 BJJCZ USBLMCV4 (9588:9899) 控制卡 (請確認 USB 連線與 container 的 /dev/bus/usb passthrough)")
+
+type tagResult struct {
+	v0, v1, v2, v3, v4, v5, v6, v7 uint16
+}
+
+func (r tagResult) String() string {
+	return fmt.Sprintf("%04X %04X %04X %04X", r.v0, r.v1, r.v2, r.v3)
+}
+
+// GalvoCalib 儲存從 plug/markcfg7 讀取的出廠光學幾何校正參數 (與 driver_windows.go 相同)
+type GalvoCalib struct {
+	FieldSizeMM  float64
+	GalvoXSwap   float64
+	Aspect0      float64
+	Aspect1      float64
+	Distor0      float64
+	Distor1      float64
+	HorVer0      float64
+	HorVer1      float64
+	TrapeDistor0 float64
+	TrapeDistor1 float64
+	Negate0      float64
+	Negate1      float64
+	RedOffsetX   float64
+	RedOffsetY   float64
+	RedScaleX    float64
+	RedScaleY    float64
+}
+
+func defaultGalvoCalib() GalvoCalib {
+	return GalvoCalib{
+		FieldSizeMM:  110.0,
+		GalvoXSwap:   1,
+		Aspect0:      83.684,
+		Aspect1:      91.371,
+		Distor0:      0.975,
+		Distor1:      1.050,
+		HorVer0:      1.000,
+		HorVer1:      1.008,
+		TrapeDistor0: 1.003,
+		TrapeDistor1: 1.002,
+		RedOffsetX:   1.0,
+		RedOffsetY:   1.3,
+		RedScaleX:    1.02,
+		RedScaleY:    1.02,
+	}
+}
+
+func (c GalvoCalib) halfField() float64 {
+	if c.FieldSizeMM/2.0 <= 0 {
+		return 55.0
+	}
+	return c.FieldSizeMM / 2.0
+}
+
+// effectiveScale Mode B 對稱比例：(Aspect0 + Aspect1) / 2 / 100 (markcfg7 預設 = 0.875275)，X / Y 共用。
+// Linux 直接指令模式沒有上傳 EzCad 的 65×65 MIO_WriteCorTable 硬體 LUT，實體振鏡光學 X / Y 對稱；
+// 直接套不對稱的 Aspect0 = 83.684 / Aspect1 = 91.371 會讓 Y 比 X 多拉長 9.2% (實機 60 mm A/B 測試確認)。
+func (c GalvoCalib) effectiveScale() float64 {
+	if c.Aspect0 > 0 && c.Aspect1 > 0 {
+		return (c.Aspect0 + c.Aspect1) / 2.0 / 100.0
+	}
+	return (83.684 + 91.371) / 2.0 / 100.0
+}
+
+// DACPerMM 每 mm 對應的 DAC 數 (X / Y 對稱 = 32767 × effectiveScale / halfField；紅光再乘 REDLIGHTSCALE)
+func (c GalvoCalib) DACPerMM(isRedLight bool) (float64, float64) {
+	x := 32767.0 * c.effectiveScale() / c.halfField()
+	y := x
+	if isRedLight {
+		x *= c.RedScaleX
+		y *= c.RedScaleY
+	}
+	return x, y
+}
+
+// mmToGalvoDAC mm → 振鏡 DAC：Mode B 對稱比例 (X / Y 共用 effectiveScale) + 反向 + 紅光比例 / 偏移。
+// 實機驗證 60 × 60 mm 紅光方框為 1:1、轉角銳利 (基礎 521.457 DAC/mm、紅光 531.886 DAC/mm)。
+// GALVODISTOR / GALVOHORVER / GALVOTRAPEDISTOR 只解析顯示、不在主機端套用。
+func (c GalvoCalib) mmToGalvoDAC(xMM, yMM float64, isRedLight bool) (uint16, uint16) {
+	if isRedLight {
+		xMM = xMM*c.RedScaleX + c.RedOffsetX
+		yMM = yMM*c.RedScaleY + c.RedOffsetY
+	}
+	nx := xMM / c.halfField()
+	ny := yMM / c.halfField()
+
+	scaleX := c.effectiveScale()
+	scaleY := scaleX
+	if int(math.Round(c.Negate0)) == 1 {
+		nx = -nx
+	}
+	if int(math.Round(c.Negate1)) == 1 {
+		ny = -ny
+	}
+	dacX := math.Max(0, math.Min(65535, 32768.0+nx*32767.0*scaleX))
+	dacY := math.Max(0, math.Min(65535, 32768.0+ny*32767.0*scaleY))
+	return uint16(math.Round(dacX)), uint16(math.Round(dacY))
+}
+
+// loadMarkCfg7 與 driver_windows.go 的 readMarkCfg7 相同：檔案不存在時保留預設校正值
+func loadMarkCfg7(dir string, c *GalvoCalib, status *BoardStatus) {
+	f, err := os.Open(filepath.Join(dir, "plug", "markcfg7"))
+	if err != nil {
+		status.FieldSizeMM = "110 x 110 mm"
+		status.CfgLoaded = false
+		fillCalibStatus(*c, status)
+		return
+	}
+	defer f.Close()
+	parseVal := func(line, prefix string, target *float64) {
+		if strings.HasPrefix(line, prefix) {
+			if v, err := strconv.ParseFloat(strings.TrimPrefix(line, prefix), 64); err == nil {
+				*target = v
+			}
+		}
+	}
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if strings.HasPrefix(line, "TOTALPARTNUM=") {
+			status.TotalParts = strings.TrimPrefix(line, "TOTALPARTNUM=")
+		} else if strings.HasPrefix(line, "MARKTOTALTIME=") {
+			status.TotalTimeSec = strings.TrimPrefix(line, "MARKTOTALTIME=")
+		}
+		parseVal(line, "FIELDSIZE=", &c.FieldSizeMM)
+		parseVal(line, "GALVOX=", &c.GalvoXSwap)
+		parseVal(line, "GALVONEGATE0=", &c.Negate0)
+		parseVal(line, "GALVONEGATE1=", &c.Negate1)
+		parseVal(line, "GALVOASPECT0=", &c.Aspect0)
+		parseVal(line, "GALVOASPECT1=", &c.Aspect1)
+		parseVal(line, "GALVODISTOR0=", &c.Distor0)
+		parseVal(line, "GALVODISTOR1=", &c.Distor1)
+		parseVal(line, "GALVOHORVER0=", &c.HorVer0)
+		parseVal(line, "GALVOHORVER1=", &c.HorVer1)
+		parseVal(line, "GALVOTRAPEDISTOR0=", &c.TrapeDistor0)
+		parseVal(line, "GALVOTRAPEDISTOR1=", &c.TrapeDistor1)
+		parseVal(line, "REDLIGHTOFFSETX=", &c.RedOffsetX)
+		parseVal(line, "REDLIGHTOFFSETY=", &c.RedOffsetY)
+		parseVal(line, "REDLIGHTSCALE=", &c.RedScaleX)
+		parseVal(line, "REDLIGHTSCALEY=", &c.RedScaleY)
+	}
+	status.CfgLoaded = sc.Err() == nil
+	status.FieldSizeMM = fmt.Sprintf("%gx%gmm [Aspect X:%.2f / Y:%.2f → Mode B 對稱 %.4f | Distor:%.3f/%.3f (不套用)]",
+		c.FieldSizeMM, c.FieldSizeMM, c.Aspect0, c.Aspect1, c.effectiveScale(), c.Distor0, c.Distor1)
+	fillCalibStatus(*c, status)
+}
+
+// fillCalibStatus 把實際使用中的比例 / DAC-per-mm 放進狀態 (WebUI 診斷用)
+func fillCalibStatus(c GalvoCalib, status *BoardStatus) {
+	status.CalibScaleX = c.effectiveScale()
+	status.CalibScaleY = c.effectiveScale()
+	status.DacPerMMX, status.DacPerMMY = c.DACPerMM(false)
+	status.RedDacPerMMX, status.RedDacPerMMY = c.DACPerMM(true)
+}
+
+// ---------------------------------------------------------------------------
+// 直接指令路徑規劃 (純函式，不碰 USB；單元測試可直接驗證)
+// ---------------------------------------------------------------------------
+
+const (
+	gotoStepDAC      = 512.0  // GotoXY 振鏡移動每步最大 DAC 距離 (避免機械衝擊)
+	gotoMaxSteps     = 256    //
+	gotoTargetDwell  = 4      // GotoXY 終點停留次數
+	jumpStepDAC      = 1024.0 // 雕刻 jump (雷射關) 每步最大 DAC 距離
+	jumpMaxSteps     = 256    //
+	jumpDwell        = 3      // jump 終點停留次數
+	markDwell        = 2      // mark 頂點停留次數
+	markMaxSteps     = 4096   // 單一 mark 線段最多步數
+	cornerMinRepeats = 12     // 紅光預覽轉角最少重複 opGotoXY 次數 (另需滿足 previewCornerDwell 10 ms)
+	moWarmup         = 8 * time.Millisecond
+)
+
+// stepsFor 依距離與每步最大 DAC 距離計算插值步數 (1..maxSteps)
+func stepsFor(x0, y0, x1, y1 uint16, stepDAC float64, maxSteps int) int {
+	d := math.Hypot(float64(x1)-float64(x0), float64(y1)-float64(y0))
+	n := int(math.Ceil(d / stepDAC))
+	if n < 1 {
+		n = 1
+	}
+	if n > maxSteps {
+		n = maxSteps
+	}
+	return n
+}
+
+// pathBuilder 產生 GotoXY 點序列；lineTo 以線性插值走到終點 (含終點)，並在終點重複 dwell 次 (總次數)
+type pathBuilder struct {
+	pts  [][2]uint16
+	x, y uint16
+}
+
+func newPath(x, y uint16) *pathBuilder { return &pathBuilder{x: x, y: y} }
+
+func (b *pathBuilder) lineTo(x, y uint16, steps, dwell int) {
+	if steps < 1 {
+		steps = 1
+	}
+	x0, y0 := float64(b.x), float64(b.y)
+	for i := 1; i <= steps; i++ {
+		t := float64(i) / float64(steps)
+		b.pts = append(b.pts, [2]uint16{
+			uint16(math.Round(x0 + t*(float64(x)-x0))),
+			uint16(math.Round(y0 + t*(float64(y)-y0))),
+		})
+	}
+	for i := 1; i < dwell; i++ {
+		b.pts = append(b.pts, [2]uint16{x, y})
+	}
+	b.x, b.y = x, y
+}
+
+// gotoPath 從目前位置平滑移動到目標 (micro-step + 終點 4 次停留)
+func gotoPath(fromX, fromY, toX, toY uint16) [][2]uint16 {
+	b := newPath(fromX, fromY)
+	b.lineTo(toX, toY, stepsFor(fromX, fromY, toX, toY, gotoStepDAC, gotoMaxSteps), gotoTargetDwell)
+	return b.pts
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// previewEdgeSteps 方框 / 十字每邊雙餘弦 S 曲線步數 N = clamp(round(sizeMM × 0.7), 24, 48)
+func previewEdgeSteps(sizeMM float64) int {
+	return clampInt(int(math.Round(sizeMM*0.7)), 24, 48)
+}
+
+// previewCornerDwell 轉角 / 十字端點煞車停留時間：固定 10 ms (實機驗證)
+func previewCornerDwell(sizeMM float64) time.Duration {
+	return 10 * time.Millisecond
+}
+
+// doubleCosine 雙餘弦 S 曲線：t1 = (1 − cos(π·u)) / 2，t = (1 − cos(π·t1)) / 2，u = s / N
+func doubleCosine(u float64) float64 {
+	t1 := (1.0 - math.Cos(u*math.Pi)) / 2.0
+	return (1.0 - math.Cos(t1*math.Pi)) / 2.0
+}
+
+// previewPt 紅光預覽點；dwell > 0 表示轉角：在此點持續送 opGotoXY 直到經過 dwell 且至少 cornerMinRepeats 次
+type previewPt struct {
+	x, y  uint16
+	dwell time.Duration
+}
+
+// sCurveBuilder 直線邊以雙餘弦 S 曲線插值 (doubleCosine)，s = 1..N：
+// 從轉角 i 加速離開、在轉角 i+1 速度降為 0，避免大尺寸方框高速撞進 90° 轉角而過衝成圓角
+type sCurveBuilder struct {
+	pts  []previewPt
+	x, y uint16
+}
+
+func (b *sCurveBuilder) start(x, y uint16, dwell time.Duration) {
+	b.pts = append(b.pts, previewPt{x, y, dwell})
+	b.x, b.y = x, y
+}
+
+func (b *sCurveBuilder) edge(x, y uint16, steps int, dwell time.Duration) {
+	if steps < 1 {
+		steps = 1
+	}
+	x0, y0 := float64(b.x), float64(b.y)
+	for s := 1; s <= steps; s++ {
+		t := doubleCosine(float64(s) / float64(steps))
+		p := previewPt{x: uint16(math.Round(x0 + t*(float64(x)-x0))), y: uint16(math.Round(y0 + t*(float64(y)-y0)))}
+		if s == steps {
+			p = previewPt{x, y, dwell}
+		}
+		b.pts = append(b.pts, p)
+	}
+	b.x, b.y = x, y
+}
+
+// previewLoop 紅光預覽一圈的點序列 (從 loop[0] 開始、回到 loop[0] 前結束，可無縫重複)
+func previewLoop(c GalvoCalib, shape string, sizeMM float64) []previewPt {
+	half := sizeMM / 2.0
+	n := previewEdgeSteps(sizeMM)
+	dwell := previewCornerDwell(sizeMM)
+	switch shape {
+	case "circle": // 圓沒有轉角：等角速度 72..96 點
+		cnt := clampInt(int(math.Round(72+(sizeMM-2)/88*24)), 72, 96)
+		pts := make([]previewPt, 0, cnt)
+		for i := 0; i < cnt; i++ {
+			ang := float64(i) / float64(cnt) * 2.0 * math.Pi
+			x, y := c.mmToGalvoDAC(half*math.Cos(ang), half*math.Sin(ang), true)
+			pts = append(pts, previewPt{x: x, y: y})
+		}
+		return pts
+	case "cross":
+		lx, ly := c.mmToGalvoDAC(-half, 0, true)
+		rx, ry := c.mmToGalvoDAC(half, 0, true)
+		cx, cy := c.mmToGalvoDAC(0, 0, true)
+		tx, ty := c.mmToGalvoDAC(0, half, true)
+		bx, by := c.mmToGalvoDAC(0, -half, true)
+		hn := (n + 1) / 2
+		b := &sCurveBuilder{}
+		b.start(lx, ly, dwell)
+		b.edge(rx, ry, n, dwell) // 水平線：左 → 右
+		b.edge(cx, cy, hn, 0)
+		b.edge(tx, ty, hn, dwell) // 垂直線：上 → 下
+		b.edge(bx, by, n, dwell)
+		b.edge(cx, cy, hn, 0)
+		b.edge(lx, ly, hn, 0) // 回起點 (下一圈開頭停留)
+		return b.pts[:len(b.pts)-1]
+	default: // square
+		x0, y0 := c.mmToGalvoDAC(-half, half, true)
+		x1, y1 := c.mmToGalvoDAC(half, half, true)
+		x2, y2 := c.mmToGalvoDAC(half, -half, true)
+		x3, y3 := c.mmToGalvoDAC(-half, -half, true)
+		b := &sCurveBuilder{}
+		b.start(x0, y0, dwell)
+		b.edge(x1, y1, n, dwell)
+		b.edge(x2, y2, n, dwell)
+		b.edge(x3, y3, n, dwell)
+		b.edge(x0, y0, n, 0) // 終點即下一圈起點 (下一圈開頭的停留)
+		return b.pts[:len(b.pts)-1]
+	}
+}
+
+// markStepDAC 雕刻 mark 每步 DAC 距離：與 speedWord 成正比 (450 → 112 DAC ≈ 0.22 mm)
+func markStepDAC(speedWord uint16) float64 {
+	return math.Max(16, math.Min(1024, float64(speedWord)/4.0))
+}
+
+// markProgram 把雕刻項目轉成 12-byte 直接指令序列 (不含開頭設定 / 結尾收尾)：
+// jump = 雷射關 + 插值 GotoXY + 3 次停留；mark = 雷射開 + 依長度與速度插值 GotoXY + 2 次停留；
+// 由 mark 轉 jump 或路徑結束時一定先 LaserSignalOff。起點為中心 (0x8000, 0x8000)。
+func markProgram(items []lmcItem, speedWord uint16) [][]uint16 {
+	prog := [][]uint16{{opLaserSignalOff}}
+	laserOn := false
+	curX, curY := uint16(lmcCenter), uint16(lmcCenter)
+	mStep := markStepDAC(speedWord)
+	for _, it := range items {
+		b := newPath(curX, curY)
+		if it.mark {
+			if !laserOn {
+				prog = append(prog, []uint16{opLaserSignalOn})
+				laserOn = true
+			}
+			b.lineTo(it.x, it.y, stepsFor(curX, curY, it.x, it.y, mStep, markMaxSteps), markDwell)
+		} else {
+			if laserOn {
+				prog = append(prog, []uint16{opLaserSignalOff})
+				laserOn = false
+			}
+			b.lineTo(it.x, it.y, stepsFor(curX, curY, it.x, it.y, jumpStepDAC, jumpMaxSteps), jumpDwell)
+		}
+		for _, p := range b.pts {
+			prog = append(prog, []uint16{opGotoXY, p[0], p[1]})
+		}
+		curX, curY = it.x, it.y
+	}
+	if laserOn {
+		prog = append(prog, []uint16{opLaserSignalOff})
+	}
+	// 雷射關閉後平滑回中心
+	b := newPath(curX, curY)
+	b.lineTo(lmcCenter, lmcCenter, stepsFor(curX, curY, lmcCenter, lmcCenter, jumpStepDAC, jumpMaxSteps), jumpDwell)
+	for _, p := range b.pts {
+		prog = append(prog, []uint16{opGotoXY, p[0], p[1]})
+	}
+	return prog
+}
+
+type shapeMarkParams struct {
+	items     []lmcItem
+	powerWord uint16
+	speedWord uint16
+}
+
+// shapeMarkItems 與 driver_windows.go ExecuteLaserMark 相同的幾何 (圓 / 十字 / 方框) 與參數夾限
+func shapeMarkItems(c GalvoCalib, req MarkRequest) shapeMarkParams {
+	if req.SizeMM < 1 {
+		req.SizeMM = 10
+	}
+	if req.SizeMM > 90 {
+		req.SizeMM = 90
+	}
+	if req.ScaleX < 0.7 || req.ScaleX > 1.3 {
+		req.ScaleX = 1.0
+	}
+	if req.ScaleY < 0.7 || req.ScaleY > 1.3 {
+		req.ScaleY = 1.0
+	}
+	if req.PowerPct < 1 {
+		req.PowerPct = 20
+	}
+	if req.PowerPct > 100 {
+		req.PowerPct = 100
+	}
+	if req.SpeedWord < 50 || req.SpeedWord > 5000 {
+		req.SpeedWord = 348
+	}
+	powerWord := uint16(math.Round((req.PowerPct / 100.0) * 4095.0))
+	radiusX := (req.SizeMM / 2.0) * req.ScaleX
+	radiusY := (req.SizeMM / 2.0) * req.ScaleY
+
+	var items []lmcItem
+	jump := func(x, y uint16) { items = append(items, lmcItem{x: x, y: y}) }
+	mark := func(x, y uint16) { items = append(items, lmcItem{mark: true, x: x, y: y}) }
+	switch req.Shape {
+	case "circle":
+		segs, overburn := 144, 3
+		jump(c.mmToGalvoDAC(radiusX, 0, false))
+		for i := 1; i <= segs+overburn; i++ {
+			ang := (float64(i) / float64(segs)) * 2.0 * math.Pi
+			mark(c.mmToGalvoDAC(radiusX*math.Cos(ang), radiusY*math.Sin(ang), false))
+		}
+	case "cross":
+		jump(c.mmToGalvoDAC(-radiusX, 0, false))
+		mark(c.mmToGalvoDAC(radiusX, 0, false))
+		jump(c.mmToGalvoDAC(0, -radiusY, false))
+		mark(c.mmToGalvoDAC(0, radiusY, false))
+	default:
+		p0x, p0y := c.mmToGalvoDAC(-radiusX, radiusY, false)
+		jump(p0x, p0y)
+		mark(c.mmToGalvoDAC(radiusX, radiusY, false))
+		mark(c.mmToGalvoDAC(radiusX, -radiusY, false))
+		mark(c.mmToGalvoDAC(-radiusX, -radiusY, false))
+		mark(p0x, p0y)
+	}
+	return shapeMarkParams{items: items, powerWord: powerWord, speedWord: req.SpeedWord}
+}
+
+type lmcItem struct {
+	mark bool
+	x, y uint16
+	poly uint16
+}
+
+func clampScale(v float64) float64 {
+	if v < 0.7 || v > 1.3 {
+		return 1.0
+	}
+	return v
+}
+
+func clampPowerSpeed(powerPct float64, speedWord uint16) (uint16, uint16) {
+	if powerPct < 1 {
+		powerPct = 35
+	}
+	if powerPct > 100 {
+		powerPct = 100
+	}
+	if speedWord < 50 || speedWord > 5000 {
+		speedWord = 450
+	}
+	return uint16(math.Round((powerPct / 100.0) * 4095.0)), speedWord
+}
+
+// qrMarkItems 與 driver_windows.go ExecuteQRCodeMark 相同：合併閉合輪廓 + (選用) 弓字形 hatch
+func qrMarkItems(c GalvoCalib, req QRVectorRequest, vec QRVectorResponse) []lmcItem {
+	scaleX, scaleY := clampScale(req.ScaleX), clampScale(req.ScaleY)
+	half := vec.OverallMM / 2.0
+	var items []lmcItem
+	for _, poly := range vec.ContoursMM {
+		if len(poly) < 3 {
+			continue
+		}
+		x0, y0 := c.mmToGalvoDAC((poly[0][0]-half)*scaleX, (half-poly[0][1])*scaleY, false)
+		items = append(items, lmcItem{x: x0, y: y0})
+		for i := 1; i < len(poly); i++ {
+			nx, ny := c.mmToGalvoDAC((poly[i][0]-half)*scaleX, (half-poly[i][1])*scaleY, false)
+			items = append(items, lmcItem{mark: true, x: nx, y: ny})
+		}
+		items = append(items, lmcItem{mark: true, x: x0, y: y0})
+	}
+
+	hatchStep := req.HatchStepMM
+	if hatchStep > 0 && hatchStep < 0.02 {
+		hatchStep = 0.02
+	}
+	if hatchStep <= 0 {
+		return items
+	}
+	mat, _, _, err := encodePureQR(strings.TrimSpace(req.Text), req.ECC)
+	if err != nil {
+		return items
+	}
+	n := mat.size
+	m := vec.ModuleMM
+	q := float64(vec.QuietZone) * m
+	linesPerMod := int(math.Max(1, math.Round(m/hatchStep)))
+	dirFlip := false
+	for r := 0; r < n; r++ {
+		for sub := 0; sub < linesPerMod; sub++ {
+			yTop := q + (float64(r)+(float64(sub)+0.5)/float64(linesPerMod))*m
+			yPhys := (half - yTop) * scaleY
+			for col := 0; col < n; {
+				if !mat.modules[r][col] {
+					col++
+					continue
+				}
+				end := col
+				for end+1 < n && mat.modules[r][end+1] {
+					end++
+				}
+				xL := (q + float64(col)*m - half) * scaleX
+				xR := (q + float64(end+1)*m - half) * scaleX
+				lx, ly := c.mmToGalvoDAC(xL, yPhys, false)
+				rx, ry := c.mmToGalvoDAC(xR, yPhys, false)
+				if !dirFlip {
+					items = append(items, lmcItem{x: lx, y: ly}, lmcItem{mark: true, x: rx, y: ry})
+				} else {
+					items = append(items, lmcItem{x: rx, y: ry}, lmcItem{mark: true, x: lx, y: ly})
+				}
+				col = end + 1
+			}
+			dirFlip = !dirFlip
+		}
+	}
+	return items
+}
+
+// vectorMarkItems 與 driver_windows.go ExecuteVectorMark 相同：輪廓 + Even-Odd 掃描線 hatch
+func vectorMarkItems(c GalvoCalib, req VectorMarkRequest) ([]lmcItem, error) {
+	if len(req.Polylines) == 0 {
+		return nil, fmt.Errorf("沒有可雕刻的 SVG 向量路徑")
+	}
+	if req.WidthMM <= 0 || req.HeightMM <= 0 || req.WidthMM > 95 || req.HeightMM > 95 {
+		return nil, fmt.Errorf("SVG 實體尺寸超出安全工作區範圍 (1~95 mm)")
+	}
+	scaleX, scaleY := clampScale(req.ScaleX), clampScale(req.ScaleY)
+	halfW, halfH := req.WidthMM/2.0, req.HeightMM/2.0
+	var items []lmcItem
+	for _, pl := range req.Polylines {
+		if len(pl.Points) < 2 {
+			continue
+		}
+		x0, y0 := c.mmToGalvoDAC((pl.Points[0][0]-halfW)*scaleX, (halfH-pl.Points[0][1])*scaleY, false)
+		items = append(items, lmcItem{x: x0, y: y0})
+		for i := 1; i < len(pl.Points); i++ {
+			nx, ny := c.mmToGalvoDAC((pl.Points[i][0]-halfW)*scaleX, (halfH-pl.Points[i][1])*scaleY, false)
+			items = append(items, lmcItem{mark: true, x: nx, y: ny})
+		}
+		if pl.Closed {
+			items = append(items, lmcItem{mark: true, x: x0, y: y0})
+		}
+	}
+
+	hatchStep := req.HatchStepMM
+	if hatchStep > 0 && hatchStep < 0.03 {
+		hatchStep = 0.03
+	}
+	if hatchStep > 0 {
+		type edge struct{ x1, y1, x2, y2 float64 }
+		var edges []edge
+		for _, pl := range req.Polylines {
+			if !pl.Closed || len(pl.Points) < 3 {
+				continue
+			}
+			for i := 0; i < len(pl.Points); i++ {
+				p1 := pl.Points[i]
+				p2 := pl.Points[(i+1)%len(pl.Points)]
+				if math.Abs(p1[1]-p2[1]) > 1e-6 {
+					edges = append(edges, edge{p1[0], p1[1], p2[0], p2[1]})
+				}
+			}
+		}
+		dirFlip := false
+		for y := hatchStep / 2.0; y < req.HeightMM; y += hatchStep {
+			var xs []float64
+			for _, e := range edges {
+				if (e.y1 <= y && e.y2 > y) || (e.y2 <= y && e.y1 > y) {
+					t := (y - e.y1) / (e.y2 - e.y1)
+					xs = append(xs, e.x1+t*(e.x2-e.x1))
+				}
+			}
+			if len(xs) < 2 {
+				continue
+			}
+			for i := 0; i < len(xs)-1; i++ {
+				for j := i + 1; j < len(xs); j++ {
+					if xs[j] < xs[i] {
+						xs[i], xs[j] = xs[j], xs[i]
+					}
+				}
+			}
+			yPhys := (halfH - y) * scaleY
+			if !dirFlip {
+				for k := 0; k+1 < len(xs); k += 2 {
+					if xs[k+1]-xs[k] < 0.01 {
+						continue
+					}
+					lx, ly := c.mmToGalvoDAC((xs[k]-halfW)*scaleX, yPhys, false)
+					rx, ry := c.mmToGalvoDAC((xs[k+1]-halfW)*scaleX, yPhys, false)
+					items = append(items, lmcItem{x: lx, y: ly}, lmcItem{mark: true, x: rx, y: ry})
+				}
+			} else {
+				for k := (len(xs)/2)*2 - 2; k >= 0; k -= 2 {
+					if xs[k+1]-xs[k] < 0.01 {
+						continue
+					}
+					rx, ry := c.mmToGalvoDAC((xs[k+1]-halfW)*scaleX, yPhys, false)
+					lx, ly := c.mmToGalvoDAC((xs[k]-halfW)*scaleX, yPhys, false)
+					items = append(items, lmcItem{x: rx, y: ry}, lmcItem{mark: true, x: lx, y: ly})
+				}
+			}
+			dirFlip = !dirFlip
+		}
+	}
+	if len(items) == 0 {
+		return nil, fmt.Errorf("產生的雕刻指令為空")
+	}
+	return items, nil
+}
+
+// ---------------------------------------------------------------------------
+// usbfs 傳輸層
+// ---------------------------------------------------------------------------
+
+type usbdevfsBulkTransfer struct {
+	ep      uint32
+	length  uint32
+	timeout uint32 // ms
+	data    unsafe.Pointer
+}
+
+func usbIoc(dir, nr, size uintptr) uintptr { return dir<<30 | size<<16 | uintptr('U')<<8 | nr }
+
+var (
+	usbdevfsBulk             = usbIoc(3, 2, unsafe.Sizeof(usbdevfsBulkTransfer{})) // _IOWR('U', 2, ...)
+	usbdevfsClaimInterface   = usbIoc(2, 15, 4)                                    // _IOR('U', 15, unsigned int)
+	usbdevfsReleaseInterface = usbIoc(2, 16, 4)                                    // _IOR('U', 16, unsigned int)
+)
+
+func usbIoctl(fd int, req uintptr, arg unsafe.Pointer) (int, error) {
+	r, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), req, uintptr(arg))
+	if e != 0 {
+		return int(r), e
+	}
+	return int(r), nil
+}
+
+// usbRoot 可在測試中覆寫
+var usbRoot = "/dev/bus/usb"
+
+// isLMCDescriptor 判斷 usbfs 節點開頭的 USB device descriptor 是否為 9588:9899
+func isLMCDescriptor(desc []byte) bool {
+	return len(desc) >= 12 && desc[1] == 0x01 &&
+		binary.LittleEndian.Uint16(desc[8:]) == lmcVID &&
+		binary.LittleEndian.Uint16(desc[10:]) == lmcPID
+}
+
+// findLMCPath 掃描 /dev/bus/usb/*/* (讀 device descriptor，不需 sysfs)；每次操作重新尋找以支援重新插拔
+func findLMCPath() (string, error) {
+	nodes, _ := filepath.Glob(filepath.Join(usbRoot, "*", "*"))
+	for _, p := range nodes {
+		f, err := os.Open(p)
+		if err != nil {
+			continue
+		}
+		desc := make([]byte, 18)
+		n, _ := io.ReadFull(f, desc)
+		f.Close()
+		if isLMCDescriptor(desc[:n]) {
+			return p, nil
+		}
+	}
+	return "", errLMCNotFound
+}
+
+type lmcHandle struct {
+	fd   int
+	path string
+}
+
+func openLMC() (*lmcHandle, error) {
+	path, err := findLMCPath()
+	if err != nil {
+		return nil, err
+	}
+	fd, err := syscall.Open(path, syscall.O_RDWR|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("無法開啟 %s (權限不足或未 passthrough)：%w", path, err)
+	}
+	iface := uint32(lmcInterface)
+	deadline := time.Now().Add(lmcClaimWait)
+	for {
+		_, err = usbIoctl(fd, usbdevfsClaimInterface, unsafe.Pointer(&iface))
+		if err == nil {
+			return &lmcHandle{fd: fd, path: path}, nil
+		}
+		if !errors.Is(err, syscall.EBUSY) || time.Now().After(deadline) {
+			syscall.Close(fd)
+			if errors.Is(err, syscall.EBUSY) {
+				return nil, fmt.Errorf("控制卡 %s 正由另一個服務使用中 (EBUSY)，請稍後再試", path)
+			}
+			return nil, fmt.Errorf("claim interface 失敗 (%s)：%w", path, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func (h *lmcHandle) close() {
+	iface := uint32(lmcInterface)
+	_, _ = usbIoctl(h.fd, usbdevfsReleaseInterface, unsafe.Pointer(&iface))
+	syscall.Close(h.fd)
+}
+
+func (h *lmcHandle) bulk(ep uint32, buf []byte, timeoutMs uint32) (int, error) {
+	if len(buf) == 0 {
+		return 0, nil
+	}
+	xfer := usbdevfsBulkTransfer{ep: ep, length: uint32(len(buf)), timeout: timeoutMs, data: unsafe.Pointer(&buf[0])}
+	n, err := usbIoctl(h.fd, usbdevfsBulk, unsafe.Pointer(&xfer))
+	runtime.KeepAlive(buf)
+	return n, err
+}
+
+func encodeLMCCmd(op uint16, p ...uint16) []byte {
+	pkt := make([]byte, 12)
+	binary.LittleEndian.PutUint16(pkt[0:], op)
+	for i := 0; i < len(p) && i < 5; i++ {
+		binary.LittleEndian.PutUint16(pkt[2+2*i:], p[i])
+	}
+	return pkt
+}
+
+func decodeLMCResult(b []byte) tagResult {
+	var w [8]uint16
+	for i := 0; i < 8 && 2*i+1 < len(b); i++ {
+		w[i] = binary.LittleEndian.Uint16(b[2*i:])
+	}
+	return tagResult{w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]}
+}
+
+// cmd 送出 12-byte 指令並讀回回應 (對應 LMCMIO.dll MIO_Cmd)
+func (h *lmcHandle) cmd(op uint16, p ...uint16) (tagResult, error) {
+	if op == opForbiddenExecList {
+		return tagResult{}, fmt.Errorf("opExecuteList (0x0005) 已停用：會讓控制卡鎖死在 0x0226")
+	}
+	pkt := encodeLMCCmd(op, p...)
+	if n, err := h.bulk(lmcEpOut, pkt, lmcCmdTimeoutMs); err != nil || n != len(pkt) {
+		return tagResult{}, fmt.Errorf("cmd 0x%04X 寫入 EP 0x%02X 失敗 (n=%d)：%v", op, lmcEpOut, n, err)
+	}
+	in := make([]byte, 512)
+	n, err := h.bulk(lmcEpIn, in, lmcCmdTimeoutMs)
+	if err != nil {
+		return tagResult{}, fmt.Errorf("cmd 0x%04X 讀取 EP 0x%02X 失敗：%v", op, lmcEpIn, err)
+	}
+	return decodeLMCResult(in[:n]), nil
+}
+
+// lmcCmdr 抽象 12-byte 指令通道 (實機為 *lmcHandle；測試用錄製器)
+type lmcCmdr interface {
+	cmd(op uint16, p ...uint16) (tagResult, error)
+}
+
+// runCmds 依序送出指令，遇錯即停
+func runCmds(h lmcCmdr, cmds ...[]uint16) error {
+	for _, c := range cmds {
+		if _, err := h.cmd(c[0], c[1:]...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ensureReady 初始化 / 復原：opReset(0x0003) + opResetList(0x0012)，把 0x0226 等錯誤狀態清回 0x0220
+func ensureReady(h lmcCmdr) error {
+	return runCmds(h, []uint16{opReset}, []uint16{opResetList})
+}
+
+// ---------------------------------------------------------------------------
+// LaserController 實作
+// ---------------------------------------------------------------------------
+
+type UsbLmcDriver struct {
+	mu             sync.Mutex
+	ezcadDir       string
+	allowEmission  bool
+	outPort        uint16
+	calib          GalvoCalib
+	previewing     atomic.Bool
+	stopFlag       atomic.Bool
+	previewEndUnix atomic.Int64
+	lastX          atomic.Uint32
+	lastY          atomic.Uint32
+	cachedStatus   BoardStatus
+	rawLogOnce     sync.Once
+}
+
+func newUsbLmcDriver(ezcadDir string) *UsbLmcDriver {
+	d := &UsbLmcDriver{
+		ezcadDir:      ezcadDir,
+		allowEmission: os.Getenv(envAllowEmission) == "1",
+		outPort:       outPortIdle,
+		calib:         defaultGalvoCalib(),
+	}
+	var st BoardStatus
+	loadMarkCfg7(ezcadDir, &d.calib, &st)
+	d.lastX.Store(lmcCenter)
+	d.lastY.Store(lmcCenter)
+	return d
+}
+
+// usbLMCAvailable 控制卡存在且本程序可讀寫開啟 (不 claim、不送任何指令)
+func usbLMCAvailable() bool {
+	path, err := findLMCPath()
+	if err != nil {
+		return false
+	}
+	fd, err := syscall.Open(path, syscall.O_RDWR|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	syscall.Close(fd)
+	return true
+}
+
+func (d *UsbLmcDriver) platform() string {
+	return fmt.Sprintf("%s (%s) [USBLMCV4 Hardware]", runtime.GOOS, runtime.GOARCH)
+}
+
+func (d *UsbLmcDriver) emissionGate() error {
+	if d.allowEmission {
+		return nil
+	}
+	return fmt.Errorf("Linux USB 實體出光安全鎖未開啟：確認雷射工作區安全後，於 compose 設定 %s=1 並重建 container", envAllowEmission)
+}
+
+func (d *UsbLmcDriver) setPos(x, y uint16) {
+	d.lastX.Store(uint32(x))
+	d.lastY.Store(uint32(y))
+}
+
+func (d *UsbLmcDriver) GetStatus() BoardStatus {
+	if d.previewing.Load() {
+		st := d.cachedStatus
+		st.Platform = d.platform()
+		st.Connected = true
+		st.PreviewActive = true
+		rem := int(d.previewEndUnix.Load() - time.Now().Unix())
+		if rem < 0 {
+			rem = 0
+		}
+		st.PreviewRemainSec = rem
+		st.GalvoX = uint16(d.lastX.Load())
+		st.GalvoY = uint16(d.lastY.Load())
+		st.OutputPortHex = fmt.Sprintf("0x%04X", outPortRedLight)
+		st.OutputPortBin = fmt.Sprintf("%016b", outPortRedLight)
+		return st
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	status := BoardStatus{Platform: d.platform()}
+	loadMarkCfg7(d.ezcadDir, &d.calib, &status)
+
+	h, err := openLMC()
+	if err != nil {
+		status.ErrorMsg = err.Error()
+		return status
+	}
+	defer h.close()
+	status.HandleHex = "usbfs:" + h.path
+
+	rVer, err := h.cmd(opGetVersion, 1)
+	if err != nil {
+		status.ErrorMsg = err.Error()
+		return status
+	}
+	status.Connected = true
+	// 自我修復：狀態字不是 0x0220 (例如 0x0226) → opReset + opResetList，再重讀
+	if rVer.v3 != lmcReadyState {
+		prev := rVer.v3
+		if err := ensureReady(h); err == nil {
+			if r2, err := h.cmd(opGetVersion, 1); err == nil {
+				rVer = r2
+			}
+		}
+		log.Printf("[usblmc] 狀態字 0x%04X ≠ 0x%04X → opReset + opResetList → 0x%04X", prev, lmcReadyState, rVer.v3)
+	}
+	status.StateHex = fmt.Sprintf("0x%04X (USB status word)", rVer.v3)
+
+	var errs []string
+	read := func(op uint16, p ...uint16) (tagResult, bool) {
+		r, err := h.cmd(op, p...)
+		if err != nil {
+			errs = append(errs, err.Error())
+			return r, false
+		}
+		return r, true
+	}
+	status.FirmwareVer = fmt.Sprintf("0x%04X (Sub: 0x%04X)", rVer.v1, rVer.v2)
+	rSN, _ := read(opGetSerialNo)
+	status.SerialNo = fmt.Sprintf("%d-%d", rSN.v1, rSN.v2)
+	if rChip, ok := read(opGetChipID); ok {
+		status.ChipIDState = fmt.Sprintf("Ret=%d | State=0x%04X (%d)", rChip.v0, rChip.v1, rChip.v1)
+	} else {
+		status.ChipIDState = "N/A (read error)"
+	}
+	rList, _ := read(opGetListStatus)
+	status.ListReady = rList.v0 == 1
+	status.ListStateHex = fmt.Sprintf("0x%04X", rList.v0)
+	rPos, _ := read(opGetPositionXY)
+	status.GalvoX, status.GalvoY = rPos.v1, rPos.v2
+	d.setPos(rPos.v1, rPos.v2)
+	rPort, _ := read(opReadPort)
+	ioVal := rPort.v1
+	status.InputPortHex = fmt.Sprintf("0x%04X", ioVal)
+	status.InputPortBin = fmt.Sprintf("%016b", ioVal)
+	status.OutputPortHex = fmt.Sprintf("0x%04X", d.outPort)
+	status.OutputPortBin = fmt.Sprintf("%016b", d.outPort)
+	status.HeadUnlocked = (ioVal&(1<<0)) != 0 && (ioVal&(1<<2)) != 0
+	status.ButtonPressed = (ioVal & (1 << 15)) == 0
+	if len(errs) > 0 {
+		status.ErrorMsg = strings.Join(errs, "; ")
+	}
+
+	d.rawLogOnce.Do(func() {
+		log.Printf("[usblmc] %s raw words: GetVersion=[%s] GetSerialNo=[%s] GetListStatus=[%s] GetPositionXY=[%s] ReadPort=[%s]",
+			h.path, rVer, rSN, rList, rPos, rPort)
+	})
+	d.cachedStatus = status
+	return status
+}
+
+// withDevice 在 d.mu 內開啟控制卡、執行 fn、釋放
+func (d *UsbLmcDriver) withDevice(fn func(h *lmcHandle) error) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	h, err := openLMC()
+	if err != nil {
+		return err
+	}
+	defer h.close()
+	return fn(h)
+}
+
+func (d *UsbLmcDriver) WriteOutputPort(mask uint16, val uint16) error {
+	d.stopFlag.Store(true)
+	return d.withDevice(func(h *lmcHandle) error {
+		d.outPort = (d.outPort & ^mask) | (val & mask)
+		_, err := h.cmd(opWritePort, d.outPort, 0)
+		return err
+	})
+}
+
+// moveAlong 逐點送 opGotoXY 並更新即時座標；stop 回傳 true 時提前結束 (回傳 false 表示被中止)
+func (d *UsbLmcDriver) moveAlong(h lmcCmdr, pts [][2]uint16, stop func() bool) (bool, error) {
+	for _, p := range pts {
+		if stop != nil && stop() {
+			return false, nil
+		}
+		if _, err := h.cmd(opGotoXY, p[0], p[1]); err != nil {
+			return false, err
+		}
+		d.setPos(p[0], p[1])
+	}
+	return true, nil
+}
+
+func (d *UsbLmcDriver) currentPos(h lmcCmdr) (uint16, uint16) {
+	if r, err := h.cmd(opGetPositionXY); err == nil && !(r.v1 == 0 && r.v2 == 0) {
+		return r.v1, r.v2
+	}
+	return uint16(d.lastX.Load()), uint16(d.lastY.Load())
+}
+
+// gotoXYOn：GetPositionXY → opReset → opResetList → SetControlMode(1) → 插值 opGotoXY + 終點 4 次停留
+func (d *UsbLmcDriver) gotoXYOn(h lmcCmdr, x, y uint16) error {
+	curX, curY := d.currentPos(h)
+	if err := ensureReady(h); err != nil {
+		return err
+	}
+	if _, err := h.cmd(opSetControlMode, 1); err != nil {
+		return err
+	}
+	_, err := d.moveAlong(h, gotoPath(curX, curY, x, y), nil)
+	return err
+}
+
+func (d *UsbLmcDriver) GotoXY(x uint16, y uint16) error {
+	d.stopFlag.Store(true)
+	return d.withDevice(func(h *lmcHandle) error { return d.gotoXYOn(h, x, y) })
+}
+
+func (d *UsbLmcDriver) RedLightPreview(sizeMM float64, speedParam int) error {
+	return d.StartShapePreview("square", sizeMM, speedParam, 3)
+}
+
+func (d *UsbLmcDriver) StartContinuousPreview(sizeMM float64, speedParam int, timeoutSec int) error {
+	return d.StartShapePreview("square", sizeMM, speedParam, timeoutSec)
+}
+
+func (d *UsbLmcDriver) StopPreview() error {
+	d.stopFlag.Store(true)
+	return nil
+}
+
+// previewSetup：opReset → SetControlMode(1) → opResetList → WritePort(0x0110) 紅光開
+func previewSetup(h lmcCmdr) error {
+	return runCmds(h, []uint16{opReset}, []uint16{opSetControlMode, 1}, []uint16{opResetList},
+		[]uint16{opWritePort, outPortRedLight, 0})
+}
+
+// previewFinish (best-effort)：opResetList → 平滑回中心 (0x8000, 0x8000) → SetControlMode(1)
+// → SetStandby(2000, 20, 1) → WritePort(d.outPort) 紅光關
+func (d *UsbLmcDriver) previewFinish(h lmcCmdr) {
+	_, _ = h.cmd(opResetList)
+	curX, curY := uint16(d.lastX.Load()), uint16(d.lastY.Load())
+	if ok, _ := d.moveAlong(h, gotoPath(curX, curY, lmcCenter, lmcCenter), nil); !ok {
+		_, _ = h.cmd(opGotoXY, lmcCenter, lmcCenter)
+	}
+	_, _ = h.cmd(opSetControlMode, 1)
+	_, _ = h.cmd(opSetStandby, 2000, 20, 1)
+	_, _ = h.cmd(opWritePort, d.outPort, 0)
+	d.setPos(lmcCenter, lmcCenter)
+}
+
+// runPreviewLoop 送一圈預覽點；轉角點以時間為準持續送 opGotoXY (≥ dwell 且 ≥ cornerMinRepeats 次) 讓振鏡煞停
+func (d *UsbLmcDriver) runPreviewLoop(h lmcCmdr, loop []previewPt, stop func() bool) error {
+	for _, p := range loop {
+		if stop() {
+			return nil
+		}
+		t0 := time.Now()
+		if _, err := h.cmd(opGotoXY, p.x, p.y); err != nil {
+			return err
+		}
+		d.setPos(p.x, p.y)
+		if p.dwell <= 0 {
+			continue
+		}
+		for n := 1; n < cornerMinRepeats || time.Since(t0) < p.dwell; n++ {
+			if _, err := h.cmd(opGotoXY, p.x, p.y); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// runPreview 紅光預覽主迴圈 (不開 MO、不送 EnableLaser / LaserSignalOn)
+func (d *UsbLmcDriver) runPreview(h lmcCmdr, loop []previewPt) error {
+	if err := previewSetup(h); err != nil {
+		return err
+	}
+	stop := func() bool { return d.stopFlag.Load() || time.Now().Unix() >= d.previewEndUnix.Load() }
+	curX, curY := d.currentPos(h)
+	if ok, err := d.moveAlong(h, gotoPath(curX, curY, loop[0].x, loop[0].y), stop); err != nil || !ok {
+		return err
+	}
+	for !stop() {
+		if err := d.runPreviewLoop(h, loop, stop); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// StartShapePreview 紅光連續預覽：主機端逐點 opGotoXY (square / circle / cross)；
+// 方框 / 十字直線邊走雙餘弦 S 曲線，轉角 / 端點以 10 ms 時間停留煞車
+func (d *UsbLmcDriver) StartShapePreview(shape string, sizeMM float64, speedParam int, timeoutSec int) error {
+	if timeoutSec <= 0 || timeoutSec > 120 {
+		timeoutSec = 30
+	}
+	if d.previewing.Load() {
+		d.previewEndUnix.Store(time.Now().Add(time.Duration(timeoutSec) * time.Second).Unix())
+		return nil
+	}
+	if sizeMM < 2 {
+		sizeMM = 15
+	}
+	if sizeMM > 90 {
+		sizeMM = 90
+	}
+
+	d.stopFlag.Store(false)
+	d.previewing.Store(true)
+	d.previewEndUnix.Store(time.Now().Add(time.Duration(timeoutSec) * time.Second).Unix())
+	loop := previewLoop(d.calib, shape, sizeMM) // speedParam 不再影響步數 (N 只依尺寸)
+
+	go func() {
+		d.mu.Lock()
+		defer func() {
+			d.previewing.Store(false)
+			d.mu.Unlock()
+		}()
+		h, err := openLMC()
+		if err != nil {
+			log.Printf("[usblmc] 紅光預覽無法開啟控制卡：%v", err)
+			return
+		}
+		defer h.close()
+		if err := d.runPreview(h, loop); err != nil {
+			log.Printf("[usblmc] 紅光預覽中斷：%v", err)
+		}
+		d.previewFinish(h)
+	}()
+	return nil
+}
+
+// markSetup：Reset → EnableLaser → SetControlMode(1) → ResetList → 功率 DAC → PWM → Out4 → MO 開
+func markSetup(h lmcCmdr, powerWord uint16) error {
+	if err := runCmds(h,
+		[]uint16{opReset}, []uint16{opEnableLaser}, []uint16{opSetControlMode, 1}, []uint16{opResetList},
+		[]uint16{opWriteAnalogPort1, powerWord}, []uint16{opSetPwmHalfPeriod, 1000}, []uint16{opSetPwmPulseWidth, 200},
+		[]uint16{opWritePort, outPortIdle, 0}, []uint16{opIPGOpenMO, 1},
+	); err != nil {
+		return err
+	}
+	time.Sleep(moWarmup)
+	return nil
+}
+
+// finishMark 雕刻結束 / 中止收尾 (best-effort，一律執行到底)：
+// LaserSignalOff → MO 關 → DisableLaser → 回中心 → SetStandby → WritePort(0x0010)
+func (d *UsbLmcDriver) finishMark(h lmcCmdr) {
+	_, _ = h.cmd(opLaserSignalOff)
+	_, _ = h.cmd(opIPGOpenMO, 0)
+	_, _ = h.cmd(opDisableLaser)
+	_, _ = h.cmd(opGotoXY, lmcCenter, lmcCenter)
+	_, _ = h.cmd(opSetStandby, 2000, 20, 1)
+	_, _ = h.cmd(opWritePort, outPortIdle, 0)
+	d.outPort = outPortIdle
+	d.setPos(lmcCenter, lmcCenter)
+}
+
+// markOn 在已開啟的控制卡上執行：設定 → 直接指令雕刻程式 → 收尾
+func (d *UsbLmcDriver) markOn(h lmcCmdr, powerWord uint16, prog [][]uint16) error {
+	err := func() error {
+		if err := markSetup(h, powerWord); err != nil {
+			return err
+		}
+		for _, c := range prog {
+			if _, err := h.cmd(c[0], c[1:]...); err != nil {
+				return err
+			}
+			if c[0] == opGotoXY {
+				d.setPos(c[1], c[2])
+			}
+		}
+		return nil
+	}()
+	d.finishMark(h)
+	if err != nil {
+		return fmt.Errorf("雕刻中止 (已送出 LaserSignalOff / MO 關閉 / DisableLaser 序列)：%w", err)
+	}
+	return nil
+}
+
+// runMark 以 12-byte 直接指令雕刻 (不使用清單封包 / ExecuteList)
+func (d *UsbLmcDriver) runMark(items []lmcItem, powerWord, speedWord uint16) error {
+	if err := d.emissionGate(); err != nil {
+		return err
+	}
+	if len(items) == 0 {
+		return fmt.Errorf("產生的雕刻指令為空")
+	}
+	prog := markProgram(items, speedWord)
+	d.stopFlag.Store(true) // 停止進行中的紅光預覽
+	return d.withDevice(func(h *lmcHandle) error { return d.markOn(h, powerWord, prog) })
+}
+
+func (d *UsbLmcDriver) ExecuteLaserMark(req MarkRequest) error {
+	if err := d.emissionGate(); err != nil {
+		return err
+	}
+	p := shapeMarkItems(d.calib, req)
+	return d.runMark(p.items, p.powerWord, p.speedWord)
+}
+
+func (d *UsbLmcDriver) ExecuteQRCodeMark(req QRVectorRequest) (QRVectorResponse, error) {
+	vec := GenerateQRVector(req)
+	if !vec.OK {
+		return vec, fmt.Errorf("%s", vec.Error)
+	}
+	if err := d.emissionGate(); err != nil {
+		return vec, err
+	}
+	powerWord, speedWord := clampPowerSpeed(req.PowerPct, req.SpeedWord)
+	return vec, d.runMark(qrMarkItems(d.calib, req, vec), powerWord, speedWord)
+}
+
+func (d *UsbLmcDriver) ExecuteVectorMark(req VectorMarkRequest) error {
+	if err := d.emissionGate(); err != nil {
+		return err
+	}
+	items, err := vectorMarkItems(d.calib, req)
+	if err != nil {
+		return err
+	}
+	powerWord, speedWord := clampPowerSpeed(req.PowerPct, req.SpeedWord)
+	return d.runMark(items, powerWord, speedWord)
+}

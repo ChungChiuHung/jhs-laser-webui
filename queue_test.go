@@ -15,6 +15,7 @@ import (
 
 func newTestServer(t *testing.T) (*httptest.Server, string) {
 	t.Helper()
+	t.Setenv("LASER_DRIVER", "sim") // 測試絕不驅動實體控制卡
 	dir := t.TempDir()
 	store, err := NewQueueStore(filepath.Join(dir, "data"))
 	if err != nil {

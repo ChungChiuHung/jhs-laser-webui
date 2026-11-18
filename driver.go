@@ -23,6 +23,13 @@ HeadUnlocked     bool   `json:"head_unlocked"`
 ButtonPressed    bool   `json:"button_pressed"`
 PreviewActive    bool   `json:"preview_active"`
 PreviewRemainSec int    `json:"preview_remain_sec"`
+CfgLoaded        bool    `json:"cfg_loaded"`
+CalibScaleX      float64 `json:"calib_scale_x,omitempty"`
+CalibScaleY      float64 `json:"calib_scale_y,omitempty"`
+DacPerMMX        float64 `json:"dac_per_mm_x,omitempty"`
+DacPerMMY        float64 `json:"dac_per_mm_y,omitempty"`
+RedDacPerMMX     float64 `json:"red_dac_per_mm_x,omitempty"`
+RedDacPerMMY     float64 `json:"red_dac_per_mm_y,omitempty"`
 ErrorMsg         string `json:"error_msg,omitempty"`
 }
 
