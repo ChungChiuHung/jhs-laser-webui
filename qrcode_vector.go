@@ -18,6 +18,9 @@ ScaleX      float64 `json:"scale_x"`
 ScaleY      float64 `json:"scale_y"`
 PowerPct    float64 `json:"power_pct"`
 SpeedWord   uint16  `json:"speed_word"`
+NoBorder    bool    `json:"no_border"` // 雕刻時不刻 size_mm 外框 (預設刻外框)
+FreqKHz     float64 `json:"freq_khz,omitempty"` // 雷射 PWM 頻率 4..100 kHz；0 = 20 kHz
+CrossHatch  *bool   `json:"cross_hatch,omitempty"` // nil / true = X + Y 交叉填充 (0° + 90°)；false = 僅水平
 }
 
 type QRVectorResponse struct {
@@ -34,6 +37,10 @@ ContourCount int            `json:"contour_count"`
 ContoursMM   [][][2]float64 `json:"contours_mm"`
 SVG          string         `json:"svg"`
 DXF          string         `json:"dxf"`
+HatchStepMM  float64        `json:"hatch_step_mm"`
+CrossHatch   bool           `json:"cross_hatch"`
+HatchCount   int            `json:"hatch_count"`
+HatchMM      [][2][2]float64 `json:"-"` // 填充線段 {起點, 終點} (mm，與 ContoursMM 同座標：左上原點、Y 向下)
 }
 
 func fmtFloat(n float64) string {
@@ -650,6 +657,17 @@ overallMM := moduleMM * float64(totalModules)
 codeMM := moduleMM * float64(n)
 loops := traceQRContours(mat)
 
+hatchStep := req.HatchStepMM
+if hatchStep > 0 && hatchStep < qrMinHatchMM {
+hatchStep = qrMinHatchMM
+}
+var hatch [][2][2]float64
+if hatchStep > 0 {
+hatch = qrHatchSegments(mat, quiet, moduleMM, hatchStep, req.crossHatchOn())
+} else {
+hatchStep = 0
+}
+
 var svgPaths []string
 var contoursMM [][][2]float64
 for _, pts := range loops {
@@ -710,5 +728,78 @@ ContourCount: len(loops),
 ContoursMM:   contoursMM,
 SVG:          svgBuf.String(),
 DXF:          strings.Join(dxfLines, "\r\n") + "\r\n",
+HatchStepMM:  hatchStep,
+CrossHatch:   hatchStep > 0 && req.crossHatchOn(),
+HatchCount:   len(hatch),
+HatchMM:      hatch,
 }
+}
+const (
+	qrDefaultHatchMM = 0.08 // HTTP 請求未指定 hatch_step_mm 時的預設填充線距 (X + Y 交叉填充)
+	qrMinHatchMM     = 0.02
+)
+
+func (r QRVectorRequest) crossHatchOn() bool { return r.CrossHatch == nil || *r.CrossHatch }
+
+// qrHatchSegments 暗模組弓字形 (serpentine) 填充線段：
+//   Pass 1 (0°，X 軸)：逐列掃描每段連續暗模組，左→右 / 右→左交替；
+//   Pass 2 (90°，Y 軸，cross=true)：逐行掃描每段連續暗模組，上→下 / 下→上交替。
+// 反向掃描時同一條線上的 run 也反序走訪，使相鄰線段首尾相接、jump 最短。
+// 每個模組 round(moduleMM / step) 條線，置於子格中央；線段端點對齊模組邊界。
+func qrHatchSegments(mat *qrMatrix, quiet int, moduleMM, step float64, cross bool) [][2][2]float64 {
+	n := mat.size
+	q := float64(quiet) * moduleMM
+	lines := int(math.Max(1, math.Round(moduleMM/step)))
+	var segs [][2][2]float64
+	pass := func(horiz bool) {
+		dark := func(i, k int) bool {
+			if horiz {
+				return mat.modules[i][k]
+			}
+			return mat.modules[k][i]
+		}
+		flip := false
+		for i := 0; i < n; i++ {
+			var runs [][2]int // [起, 迄) 模組索引
+			for k := 0; k < n; {
+				if !dark(i, k) {
+					k++
+					continue
+				}
+				e := k
+				for e < n && dark(i, e) {
+					e++
+				}
+				runs = append(runs, [2]int{k, e})
+				k = e
+			}
+			if len(runs) == 0 {
+				continue
+			}
+			for sub := 0; sub < lines; sub++ {
+				off := q + (float64(i)+(float64(sub)+0.5)/float64(lines))*moduleMM
+				for j := range runs {
+					r := runs[j]
+					if flip {
+						r = runs[len(runs)-1-j]
+					}
+					a, b := q+float64(r[0])*moduleMM, q+float64(r[1])*moduleMM
+					if flip {
+						a, b = b, a
+					}
+					if horiz {
+						segs = append(segs, [2][2]float64{{a, off}, {b, off}})
+					} else {
+						segs = append(segs, [2][2]float64{{off, a}, {off, b}})
+					}
+				}
+				flip = !flip
+			}
+		}
+	}
+	pass(true)
+	if cross {
+		pass(false)
+	}
+	return segs
 }

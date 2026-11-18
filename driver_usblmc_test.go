@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -394,7 +396,7 @@ func TestLMCMarkProgramLaserPairing(t *testing.T) {
 			switches++
 		case opLaserSignalOff:
 			on = false
-		case opGotoXY:
+		case opGotoXY, opHostHold:
 		default:
 			t.Fatalf("unexpected op 0x%04X in mark program", c[0])
 		}
@@ -412,12 +414,12 @@ func TestLMCMarkSetupAndFinish(t *testing.T) {
 	d := newUsbLmcDriver("")
 	p := shapeMarkItems(d.calib, MarkRequest{Shape: "square", SizeMM: 10, PowerPct: 50})
 	r := &recorder{t: t}
-	if err := d.markOn(r, p.powerWord, markProgram(p.items, p.speedWord)); err != nil {
+	if err := d.markOn(r, p.powerWord, pwmHalfDefault, markProgram(p.items, p.speedWord)); err != nil {
 		t.Fatal(err)
 	}
 	ops := r.opcodes()
 	if !hasPrefix(ops, opReset, opEnableLaser, opSetControlMode, opResetList, opWriteAnalogPort1,
-		opSetPwmHalfPeriod, opSetPwmPulseWidth, opWritePort, opIPGOpenMO) || r.ops[4][1] != 2048 || r.ops[8][1] != 1 {
+		opSetPwmHalfPeriod, opSetPwmPulseWidth, opWritePort, opIPGOpenMO) || r.ops[4][1] != 2048 || r.ops[5][1] != 1000 || r.ops[6][1] != 200 || r.ops[8][1] != 1 {
 		t.Fatalf("mark setup = %04X", ops[:9])
 	}
 	tail := ops[len(ops)-6:]
@@ -428,10 +430,335 @@ func TestLMCMarkSetupAndFinish(t *testing.T) {
 
 	// USB 錯誤中途發生：仍必須送完整收尾 (雷射關、MO 關)
 	r2 := &recorder{t: t, fail: opLaserSignalOn}
-	if err := d.markOn(r2, p.powerWord, markProgram(p.items, p.speedWord)); err == nil {
+	if err := d.markOn(r2, p.powerWord, pwmHalfDefault, markProgram(p.items, p.speedWord)); err == nil {
 		t.Fatal("expected error")
 	}
 	if !hasPrefix(r2.opcodes()[len(r2.ops)-6:], want...) {
 		t.Fatalf("abort finish = %04X", r2.opcodes())
+	}
+}
+
+func dist16(ax, ay, bx, by uint16) float64 {
+	return math.Hypot(float64(ax)-float64(bx), float64(ay)-float64(by))
+}
+
+// 20 × 20 mm QR：外框 + 長 jump 煞車停留 + 開光前後停留 + mark 步距 ≤ 64 DAC
+func TestLMCQRMarkProgramTiming(t *testing.T) {
+	c := defaultGalvoCalib()
+	req := QRVectorRequest{Text: "LOT-2026-11-18-0001", SizeMM: 20, HatchStepMM: 0.1, SpeedWord: 2000}
+	vec := GenerateQRVector(req)
+	if !vec.OK || vec.QuietZone < 2 || math.Abs(vec.OverallMM-20) > 1e-6 {
+		t.Fatalf("vec: ok=%v quiet=%d overall=%.3f", vec.OK, vec.QuietZone, vec.OverallMM)
+	}
+	items := qrMarkItems(c, req, vec)
+
+	// 外框：jump 到左上 → 4 條 mark 邊，跨距 = 20 mm × 521.457 DAC/mm
+	if items[0].mark || !items[1].mark || !items[4].mark || items[4] != (lmcItem{mark: true, x: items[0].x, y: items[0].y}) {
+		t.Fatalf("border frame missing: %+v", items[:5])
+	}
+	dx, _ := c.DACPerMM(false)
+	if w := float64(int(items[1].x) - int(items[0].x)); math.Abs(w-20*dx) > 2 {
+		t.Fatalf("border width = %.0f DAC, want %.0f", w, 20*dx)
+	}
+	noBorder := req
+	noBorder.NoBorder = true
+	if len(qrMarkItems(c, noBorder, vec)) != len(items)-5 {
+		t.Fatal("no_border must drop the 5 frame items")
+	}
+
+	prog := markProgram(items, req.SpeedWord) // speedWord 2000 → 仍限制 64 DAC/步
+	on := false
+	var cur [2]uint16 = [2]uint16{lmcCenter, lmcCenter}
+	holds, lastHold := 0, -10
+	for i, op := range prog {
+		switch op[0] {
+		case opHostHold:
+			if op[3] != 2500 || op[4] < 12 || on {
+				t.Fatalf("op %d: bad jump hold %v (laser on=%v)", i, op, on)
+			}
+			if op[1] != cur[0] || op[2] != cur[1] {
+				t.Fatalf("op %d: hold not at jump target", i)
+			}
+			holds++
+			lastHold = i
+		case opLaserSignalOn:
+			// 開光前：最近一次移動若為長 jump，必須剛完成煞車停留
+			if prog[i-1][0] != opHostHold && prog[i-1][0] != opGotoXY {
+				t.Fatalf("op %d: unexpected op before laser on: %v", i, prog[i-1])
+			}
+			for k := 1; k <= laserOnDwell; k++ {
+				if prog[i+k][0] != opGotoXY || prog[i+k][1] != cur[0] || prog[i+k][2] != cur[1] {
+					t.Fatalf("op %d: laser-on pre-dwell missing at start point", i)
+				}
+			}
+			on = true
+		case opLaserSignalOff:
+			if on {
+				for k := 1; k <= laserOffDwell; k++ {
+					if prog[i-k][0] != opGotoXY || prog[i-k][1] != cur[0] || prog[i-k][2] != cur[1] {
+						t.Fatalf("op %d: laser-off end dwell missing", i)
+					}
+				}
+			}
+			on = false
+		case opGotoXY:
+			d := dist16(cur[0], cur[1], op[1], op[2])
+			if on && d > markMaxStepDAC+1 {
+				t.Fatalf("op %d: mark step %.0f DAC > 64", i, d)
+			}
+			if !on && d > jumpStepDAC+1 {
+				t.Fatalf("op %d: jump step %.0f DAC > 512", i, d)
+			}
+			// 長 jump (> 500 DAC 累積) 到達後必須先 hold 才能開光
+			cur = [2]uint16{op[1], op[2]}
+		}
+	}
+	if holds == 0 || lastHold < 0 {
+		t.Fatal("no jump braking holds generated")
+	}
+	// 每個長 jump 後、開光前都有 hold
+	jumpStart := [2]uint16{lmcCenter, lmcCenter}
+	on = false
+	cur = jumpStart
+	held := true
+	for i, op := range prog {
+		switch op[0] {
+		case opLaserSignalOff:
+			on, jumpStart, held = false, cur, true
+		case opGotoXY:
+			cur = [2]uint16{op[1], op[2]}
+			if !on && dist16(jumpStart[0], jumpStart[1], cur[0], cur[1]) > jumpHoldMinDAC {
+				held = false
+			}
+		case opHostHold:
+			held = true
+		case opLaserSignalOn:
+			if !held {
+				t.Fatalf("op %d: laser on after a >500 DAC jump without 2.5ms hold", i)
+			}
+			on = true
+		}
+	}
+	// 一個 20 mm QR 模組 (≈ 0.69 mm) 至少 5 點
+	if mod := math.Ceil(vec.ModuleMM * dx / markStepDAC(req.SpeedWord)); mod < 5 {
+		t.Fatalf("points per module = %.1f", mod)
+	}
+}
+
+func TestLMCHostHoldExecution(t *testing.T) {
+	d := newUsbLmcDriver("")
+	r := &recorder{t: t}
+	prog := markProgram([]lmcItem{{x: 20000, y: 32768}, {mark: true, x: 21000, y: 32768}}, 450)
+	start := time.Now()
+	if err := d.markOn(r, 1000, pwmHalfDefault, prog); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) < jumpHoldDwell {
+		t.Fatal("hold must last >= 2.5ms")
+	}
+	// 0xF0D0 絕不送出；jump 目標 (20000, 32768) 連續 ≥ 12 次 GotoXY 後才 LaserSignalOn
+	run := 0
+	for _, o := range r.ops {
+		if o[0] == opHostHold {
+			t.Fatal("host-only hold op leaked to device")
+		}
+		if o[0] == opGotoXY && o[1] == 20000 && o[2] == 32768 {
+			run++
+		}
+		if o[0] == opLaserSignalOn {
+			break
+		}
+	}
+	if run < jumpHoldRepeats {
+		t.Fatalf("jump target repeats before laser on = %d", run)
+	}
+}
+
+func TestLMCQRQuietZoneMinimum(t *testing.T) {
+	t.Setenv(envAllowEmission, "")
+	d := newUsbLmcDriver("")
+	vec, err := d.ExecuteQRCodeMark(QRVectorRequest{Text: "X", SizeMM: 20, QuietZone: 1})
+	if err == nil || vec.QuietZone != qrMarkMinQuiet {
+		t.Fatalf("quiet zone = %d (err=%v), want >= %d and gated", vec.QuietZone, err, qrMarkMinQuiet)
+	}
+}
+
+// X + Y 交叉填充：GenerateQRVector 同時產生水平 (y0 == y1) 與垂直 (x0 == x1) 線段，弓字形交替，
+// 每個暗模組都被兩個方向的線穿過、線段只覆蓋暗模組
+func TestQRCrossHatchSegments(t *testing.T) {
+	req := QRVectorRequest{Text: "LOT-2026-11-18-0001", SizeMM: 20, HatchStepMM: qrDefaultHatchMM}
+	vec := GenerateQRVector(req)
+	if !vec.OK || !vec.CrossHatch || vec.HatchStepMM != 0.08 || vec.HatchCount != len(vec.HatchMM) {
+		t.Fatalf("vec: ok=%v cross=%v step=%v count=%d", vec.OK, vec.CrossHatch, vec.HatchStepMM, vec.HatchCount)
+	}
+	mat, _, _, _ := encodePureQR(req.Text, req.ECC)
+	n := mat.size
+	m := (vec.OverallMM) / float64(n+2*vec.QuietZone)
+	q := float64(vec.QuietZone) * m
+	const eps = 1e-9
+	var hSegs, vSegs int
+	hitH := make([][]bool, n)
+	hitV := make([][]bool, n)
+	for i := range hitH {
+		hitH[i], hitV[i] = make([]bool, n), make([]bool, n)
+	}
+	seenV := false
+	var lastDir float64
+	var lastLine float64 = -1
+	for i, s := range vec.HatchMM {
+		x0, y0, x1, y1 := s[0][0], s[0][1], s[1][0], s[1][1]
+		horiz := math.Abs(y0-y1) < eps && math.Abs(x0-x1) > eps
+		vert := math.Abs(x0-x1) < eps && math.Abs(y0-y1) > eps
+		if !horiz && !vert {
+			t.Fatalf("seg %d is neither horizontal nor vertical: %v", i, s)
+		}
+		if horiz && seenV {
+			t.Fatalf("seg %d: horizontal pass must finish before vertical pass", i)
+		}
+		// 弓字形：同一條線方向相同，換線後方向反轉
+		line, dir := y0, x1-x0
+		if vert {
+			if !seenV {
+				lastLine = -1
+			}
+			seenV = true
+			vSegs++
+			line, dir = x0, y1-y0
+		} else {
+			hSegs++
+		}
+		if lastLine >= 0 {
+			if math.Abs(line-lastLine) < eps && dir*lastDir < 0 {
+				t.Fatalf("seg %d: direction changed within one scanline", i)
+			}
+			if math.Abs(line-lastLine) > eps && dir*lastDir > 0 {
+				t.Fatalf("seg %d: serpentine must alternate direction between scanlines", i)
+			}
+		}
+		lastLine, lastDir = line, dir
+		// 端點對齊模組邊界；涵蓋的模組必須全為暗模組
+		a, b := math.Min(x0, x1), math.Max(x0, x1)
+		fixed := y0
+		if vert {
+			a, b, fixed = math.Min(y0, y1), math.Max(y0, y1), x0
+		}
+		ka, kb := (a-q)/m, (b-q)/m
+		if math.Abs(ka-math.Round(ka)) > 1e-6 || math.Abs(kb-math.Round(kb)) > 1e-6 {
+			t.Fatalf("seg %d endpoints not on module boundary: %v", i, s)
+		}
+		fi := int((fixed - q) / m)
+		for k := int(math.Round(ka)); k < int(math.Round(kb)); k++ {
+			if horiz {
+				if !mat.modules[fi][k] {
+					t.Fatalf("seg %d covers light module r=%d c=%d", i, fi, k)
+				}
+				hitH[fi][k] = true
+			} else {
+				if !mat.modules[k][fi] {
+					t.Fatalf("seg %d covers light module r=%d c=%d", i, k, fi)
+				}
+				hitV[k][fi] = true
+			}
+		}
+	}
+	if hSegs == 0 || vSegs == 0 {
+		t.Fatalf("need both directions: horizontal=%d vertical=%d", hSegs, vSegs)
+	}
+	for r := 0; r < n; r++ {
+		for c := 0; c < n; c++ {
+			if mat.modules[r][c] && (!hitH[r][c] || !hitV[r][c]) {
+				t.Fatalf("dark module r=%d c=%d not crossed by both passes (h=%v v=%v)", r, c, hitH[r][c], hitV[r][c])
+			}
+		}
+	}
+
+	// cross_hatch=false → 只有水平 pass (與交叉版前半段完全相同)
+	off := false
+	hOnly := GenerateQRVector(QRVectorRequest{Text: req.Text, SizeMM: 20, HatchStepMM: 0.08, CrossHatch: &off})
+	if hOnly.CrossHatch || hOnly.HatchCount != hSegs {
+		t.Fatalf("cross off: cross=%v count=%d want %d", hOnly.CrossHatch, hOnly.HatchCount, hSegs)
+	}
+	// hatch 0 → 僅外框
+	if o := GenerateQRVector(QRVectorRequest{Text: req.Text, SizeMM: 20}); o.HatchCount != 0 || o.CrossHatch {
+		t.Fatalf("hatch 0 must be outline only: %d", o.HatchCount)
+	}
+	// qrMarkItems：每段填充 = jump + mark，排在外框 + 輪廓之後
+	items := qrMarkItems(defaultGalvoCalib(), req, vec)
+	tail := items[len(items)-2*vec.HatchCount:]
+	for i := 0; i < len(tail); i += 2 {
+		if tail[i].mark || !tail[i+1].mark {
+			t.Fatalf("hatch item %d must be jump+mark", i)
+		}
+	}
+	prog := markProgram(items, 450)
+	holds := 0
+	for _, op := range prog {
+		if op[0] == opHostHold {
+			holds++
+		}
+	}
+	t.Logf("20mm cross 0.08: %d H + %d V segments, %d ops, %d holds", hSegs, vSegs, len(prog), holds)
+}
+
+// HTTP：未指定 hatch_step_mm → 0.08 + 交叉；明確 0 → 僅外框；cross_hatch=0 → 僅水平
+func TestQRHTTPHatchDefaults(t *testing.T) {
+	get := func(u string) QRVectorRequest {
+		return parseQRReqFromHTTP(httptest.NewRequest(http.MethodGet, u, nil))
+	}
+	post := func(body string) QRVectorRequest {
+		return parseQRReqFromHTTP(httptest.NewRequest(http.MethodPost, "/api/qrcode/mark", strings.NewReader(body)))
+	}
+	if r := get("/api/qrcode/vector?text=A"); r.HatchStepMM != 0.08 || !r.crossHatchOn() {
+		t.Fatalf("GET default: %+v", r)
+	}
+	if r := get("/api/qrcode/vector?text=A&hatch_step_mm=0"); r.HatchStepMM != 0 {
+		t.Fatalf("GET hatch 0: %v", r.HatchStepMM)
+	}
+	if r := get("/api/qrcode/vector?text=A&cross_hatch=0"); r.crossHatchOn() {
+		t.Fatal("cross_hatch=0 must disable vertical pass")
+	}
+	if r := post(`{"text":"A"}`); r.HatchStepMM != 0.08 || !r.crossHatchOn() {
+		t.Fatalf("POST default: %+v", r)
+	}
+	if r := post(`{"text":"A","hatch_step_mm":0,"cross_hatch":false}`); r.HatchStepMM != 0 || r.crossHatchOn() {
+		t.Fatalf("POST explicit: %+v", r)
+	}
+	if r := post(`{"text":"A","hatch_step_mm":0.05}`); r.HatchStepMM != 0.05 {
+		t.Fatalf("POST 0.05: %v", r.HatchStepMM)
+	}
+}
+
+// freq_khz → opSetPwmHalfPeriod(0x001e)：20000 / kHz，夾限 200..5000；未設定 = 1000 (20 kHz)
+func TestPwmHalfPeriodFromFreq(t *testing.T) {
+	for _, c := range []struct {
+		khz  float64
+		want uint16
+	}{{0, 1000}, {-5, 1000}, {math.NaN(), 1000}, {20, 1000}, {4, 5000}, {100, 200}, {30, 667}, {50, 400}, {25, 800}, {2, 5000}, {200, 200}} {
+		if got := pwmHalfPeriod(c.khz); got != c.want {
+			t.Errorf("pwmHalfPeriod(%v) = %d, want %d", c.khz, got, c.want)
+		}
+	}
+	// freq_word：原始半週期 word (預設 1000)；freq_khz 優先
+	if markHalfPeriod(0, 0) != 1000 || markHalfPeriod(0, 1000) != 1000 || markHalfPeriod(0, 50) != 200 ||
+		markHalfPeriod(0, 9000) != 5000 || markHalfPeriod(40, 1000) != 500 {
+		t.Fatal("markHalfPeriod")
+	}
+	// markOn 把半週期送到 opSetPwmHalfPeriod
+	d := newUsbLmcDriver("")
+	r := &recorder{t: t}
+	if err := d.markOn(r, 2048, pwmHalfPeriod(50), markProgram([]lmcItem{{x: 30000, y: 32768}, {mark: true, x: 31000, y: 32768}}, 450)); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, o := range r.ops {
+		if o[0] == opSetPwmHalfPeriod {
+			found = true
+			if o[1] != 400 {
+				t.Fatalf("opSetPwmHalfPeriod param = %d, want 400 (50 kHz)", o[1])
+			}
+		}
+	}
+	if !found {
+		t.Fatal("opSetPwmHalfPeriod not sent")
 	}
 }

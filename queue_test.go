@@ -144,3 +144,174 @@ func TestStatusDeleteClearDoneAndCORS(t *testing.T) {
 		t.Fatalf("cors: %d", resp.StatusCode)
 	}
 }
+
+// recCtl 包住模擬控制器，記錄實際送給驅動的 QR 打標請求
+type recCtl struct {
+	LaserController
+	marks []QRVectorRequest
+}
+
+func (c *recCtl) ExecuteQRCodeMark(req QRVectorRequest) (QRVectorResponse, error) {
+	c.marks = append(c.marks, req)
+	return c.LaserController.ExecuteQRCodeMark(req)
+}
+
+func newRecServer(t *testing.T) (*httptest.Server, string, *recCtl) {
+	t.Helper()
+	t.Setenv("LASER_DRIVER", "sim")
+	dir := t.TempDir()
+	store, err := NewQueueStore(filepath.Join(dir, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctl := &recCtl{LaserController: NewLaserController("")}
+	mux := http.NewServeMux()
+	registerQueueRoutes(mux, ctl, store, fstest.MapFS{"queue.html": {Data: []byte("<html>q</html>")}})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv, dir, ctl
+}
+
+func itemByID(t *testing.T, srv *httptest.Server, id string) map[string]any {
+	t.Helper()
+	for _, x := range getQueue(t, srv)["items"].([]any) {
+		if m := x.(map[string]any); m["id"] == id {
+			return m
+		}
+	}
+	t.Fatalf("item %s not found", id)
+	return nil
+}
+
+func TestQueueBatchParams(t *testing.T) {
+	srv, dir, _ := newRecServer(t)
+	post(t, srv, "/api/queue/enqueue", map[string]any{"items": []any{
+		sample("a", "LOT-A", "AL6061 硬陽"), sample("b", "LOT-B", "AL6061 硬陽"), sample("c", "LOT-C", "SUS304")}})
+	batch := map[string]any{"ids": []string{"a", "b", "a"}, "size_mm": 20, "power_pct": 35, "speed_word": 450,
+		"freq_khz": 20, "hatch_step_mm": 0.08, "cross_hatch": false, "no_border": true}
+	r := post(t, srv, "/api/queue/batch-params", batch)
+	if r["ok"] != true || r["updated"].(float64) != 2 || len(r["items"].([]any)) != 2 {
+		t.Fatalf("batch: %v", r)
+	}
+	for _, id := range []string{"a", "b"} {
+		m := itemByID(t, srv, id)
+		if m["size_mm"].(float64) != 20 || m["power_pct"].(float64) != 35 || m["speed_word"].(float64) != 450 ||
+			m["freq_khz"].(float64) != 20 || m["hatch_step_mm"].(float64) != 0.08 ||
+			m["cross_hatch"] != false || m["no_border"] != true || m["params_customized"] != true {
+			t.Fatalf("item %s not updated: %v", id, m)
+		}
+	}
+	if c := itemByID(t, srv, "c"); c["params_customized"] != false || c["size_mm"].(float64) != 12 || c["cross_hatch"] != nil {
+		t.Fatalf("unselected item changed: %v", c)
+	}
+
+	// 已寫入磁碟：重新載入 queue.json
+	st, err := NewQueueStore(filepath.Join(dir, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := st.Get("a")
+	if !a.ParamsCustomized || a.SizeMM != 20 || a.SpeedWord != 450 || a.FreqKHz != 20 || a.CrossHatch == nil || *a.CrossHatch ||
+		a.NoBorder == nil || !*a.NoBorder {
+		t.Fatalf("not persisted: %+v", a)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "data", "queue.json.tmp")); !os.IsNotExist(err) {
+		t.Fatal("temp file left behind")
+	}
+
+	// 驗證：全有或全無
+	for _, bad := range []map[string]any{
+		{"ids": []string{}, "size_mm": 20},
+		{"ids": []string{"a"}},
+		{"ids": []string{"a"}, "size_mm": 200},
+		{"ids": []string{"a"}, "size_mm": 0.5},
+		{"ids": []string{"a"}, "power_pct": 0},
+		{"ids": []string{"a"}, "power_pct": 101},
+		{"ids": []string{"a"}, "speed_word": 0},
+		{"ids": []string{"a"}, "speed_word": 12.5},
+		{"ids": []string{"a"}, "hatch_step_mm": -0.1},
+		{"ids": []string{"a"}, "freq_khz": 2},
+		{"ids": []string{"a"}, "freq_khz": 150},
+	} {
+		if r := post(t, srv, "/api/queue/batch-params", bad); r["_code"].(float64) != 400 {
+			t.Fatalf("expected 400 for %v: %v", bad, r)
+		}
+	}
+	if m := itemByID(t, srv, "a"); m["size_mm"].(float64) != 20 || m["power_pct"].(float64) != 35 {
+		t.Fatalf("rejected batch modified item: %v", m)
+	}
+	if r := post(t, srv, "/api/queue/batch-params", map[string]any{"ids": []string{"zz"}, "size_mm": 15}); r["_code"].(float64) != 404 {
+		t.Fatalf("unknown ids: %v", r)
+	}
+	r = post(t, srv, "/api/queue/batch-params", map[string]any{"ids": []string{"c", "zz"}, "hatch_step_mm": 0})
+	if r["updated"].(float64) != 1 || len(r["missing"].([]any)) != 1 {
+		t.Fatalf("partial: %v", r)
+	}
+	if c := itemByID(t, srv, "c"); c["hatch_step_mm"].(float64) != 0 || c["params_customized"] != true || c["size_mm"].(float64) != 12 {
+		t.Fatalf("partial batch on c: %v", c)
+	}
+
+	// Odoo 重新派送不覆蓋已綁定的參數
+	re := sample("a", "LOT-A", "AL6061 硬陽")
+	re["size_mm"], re["power_pct"] = 9, 90
+	post(t, srv, "/api/queue/enqueue", map[string]any{"items": []any{re}})
+	if m := itemByID(t, srv, "a"); m["size_mm"].(float64) != 20 || m["power_pct"].(float64) != 35 {
+		t.Fatalf("re-enqueue overwrote customized params: %v", m)
+	}
+}
+
+func TestQueueMarkUsesBoundParams(t *testing.T) {
+	srv, _, ctl := newRecServer(t)
+	post(t, srv, "/api/queue/enqueue", map[string]any{"items": []any{sample("a", "LOT-A", "AL"), sample("b", "LOT-B", "AL")}})
+	post(t, srv, "/api/queue/batch-params", map[string]any{"ids": []string{"a", "b"}, "size_mm": 20, "power_pct": 35,
+		"speed_word": 450, "freq_khz": 50, "hatch_step_mm": 0.08, "cross_hatch": false, "no_border": true})
+
+	// 選取：回傳綁定參數 + 依綁定尺寸產生的 QR
+	sel := post(t, srv, "/api/queue/select", map[string]any{"id": "a"})
+	it, qr := sel["item"].(map[string]any), sel["qr"].(map[string]any)
+	if it["size_mm"].(float64) != 20 || it["params_customized"] != true || qr["overall_mm"].(float64) != 20 || qr["cross_hatch"] != false {
+		t.Fatalf("select: item=%v qr overall=%v cross=%v", it, qr["overall_mm"], qr["cross_hatch"])
+	}
+
+	// 打標未帶覆寫 → 直接使用綁定參數
+	if r := post(t, srv, "/api/queue/mark", map[string]any{"id": "a"}); r["ok"] != true {
+		t.Fatalf("mark a: %v", r)
+	}
+	m := ctl.marks[len(ctl.marks)-1]
+	if m.SizeMM != 20 || m.PowerPct != 35 || m.SpeedWord != 450 || m.HatchStepMM != 0.08 || m.FreqKHz != 50 ||
+		m.CrossHatch == nil || *m.CrossHatch || !m.NoBorder {
+		t.Fatalf("mark a used %+v", m)
+	}
+
+	// 部分覆寫：只換功率與 cross_hatch，其餘沿用綁定值
+	if r := post(t, srv, "/api/queue/mark", map[string]any{"id": "b", "power_pct": 50, "cross_hatch": true}); r["ok"] != true {
+		t.Fatalf("mark b: %v", r)
+	}
+	m = ctl.marks[len(ctl.marks)-1]
+	if m.SizeMM != 20 || m.PowerPct != 50 || m.SpeedWord != 450 || m.CrossHatch == nil || !*m.CrossHatch || !m.NoBorder {
+		t.Fatalf("mark b used %+v", m)
+	}
+	if b := itemByID(t, srv, "b"); b["power_pct"].(float64) != 50 || b["status"] != "done" {
+		t.Fatalf("b after mark: %v", b)
+	}
+	// 覆寫值超出範圍 → 400，不打標
+	post(t, srv, "/api/queue/status", map[string]any{"id": "a", "status": "pending"})
+	n := len(ctl.marks)
+	if r := post(t, srv, "/api/queue/mark", map[string]any{"id": "a", "size_mm": 300}); r["_code"].(float64) != 400 || len(ctl.marks) != n {
+		t.Fatalf("invalid override must be rejected before marking: %v", r)
+	}
+
+	// 未自訂的項目：沿用材質預設 (AL → 0.08 mm 交叉填充)
+	post(t, srv, "/api/queue/enqueue", map[string]any{"items": []any{sample("c", "LOT-C", "AL")}})
+	post(t, srv, "/api/queue/mark", map[string]any{"id": "c"})
+	m = ctl.marks[len(ctl.marks)-1]
+	if m.SizeMM != 12 || m.PowerPct != 60 || m.HatchStepMM != 0.08 || m.CrossHatch != nil || m.NoBorder {
+		t.Fatalf("default item used %+v", m)
+	}
+	// 明確 hatch_step_mm = 0 → 僅外框
+	post(t, srv, "/api/queue/enqueue", map[string]any{"items": []any{sample("d", "LOT-D", "AL")}})
+	post(t, srv, "/api/queue/mark", map[string]any{"id": "d", "hatch_step_mm": 0})
+	if m = ctl.marks[len(ctl.marks)-1]; m.HatchStepMM != 0 {
+		t.Fatalf("explicit hatch 0 ignored: %+v", m)
+	}
+}

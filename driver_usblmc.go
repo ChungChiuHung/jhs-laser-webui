@@ -85,6 +85,7 @@ const (
 	opSetFpkParam       = 0x0062
 	opGetChipID         = 0x0066
 	opForbiddenExecList = 0x0005 // 禁止送出 (會鎖死在 0x0226)，僅供測試檢查
+	opHostHold          = 0xF0D0 // 主機端虛擬指令 {x, y, dwellUs, minRepeats}：持續送 opGotoXY(x, y)，絕不送到控制卡
 
 	outPortIdle     = 0x0010 // Out4 閒置
 	outPortRedLight = 0x0110 // Out4 + 紅光
@@ -254,15 +255,21 @@ func fillCalibStatus(c GalvoCalib, status *BoardStatus) {
 // ---------------------------------------------------------------------------
 
 const (
-	gotoStepDAC      = 512.0  // GotoXY 振鏡移動每步最大 DAC 距離 (避免機械衝擊)
-	gotoMaxSteps     = 256    //
-	gotoTargetDwell  = 4      // GotoXY 終點停留次數
-	jumpStepDAC      = 1024.0 // 雕刻 jump (雷射關) 每步最大 DAC 距離
-	jumpMaxSteps     = 256    //
-	jumpDwell        = 3      // jump 終點停留次數
-	markDwell        = 2      // mark 頂點停留次數
-	markMaxSteps     = 4096   // 單一 mark 線段最多步數
-	cornerMinRepeats = 12     // 紅光預覽轉角最少重複 opGotoXY 次數 (另需滿足 previewCornerDwell 10 ms)
+	gotoStepDAC      = 512.0 // GotoXY 振鏡移動每步最大 DAC 距離 (避免機械衝擊)
+	gotoMaxSteps     = 256   //
+	gotoTargetDwell  = 4     // GotoXY 終點停留次數
+	jumpStepDAC      = 512.0 // 雕刻 jump (雷射關) 每步最大 DAC 距離
+	jumpMaxSteps     = 512   //
+	jumpDwell        = 3     // 短 jump (≤ jumpHoldMinDAC) 終點停留次數
+	jumpHoldMinDAC   = 500.0 // jump 距離超過此值 → 終點以時間煞車停留
+	jumpHoldDwell    = 2500 * time.Microsecond
+	jumpHoldRepeats  = 12   // 煞車停留最少 opGotoXY 次數
+	laserOnDwell     = 4    // LaserSignalOn 之後在起點重複 opGotoXY 次數 (光纖脈衝能量建立)
+	laserOffDwell    = 3    // LaserSignalOff 之前在終點重複 opGotoXY 次數
+	markDwell        = 2    // mark 頂點停留次數
+	markMaxStepDAC   = 64.0 // mark 每步最大 DAC 距離 (≈ 0.12 mm；20 mm QR 模組 ≈ 340 DAC → 5~6 點)
+	markMaxSteps     = 8192 // 單一 mark 線段最多步數
+	cornerMinRepeats = 12   // 紅光預覽轉角最少重複 opGotoXY 次數 (另需滿足 previewCornerDwell 10 ms)
 	moWarmup         = 8 * time.Millisecond
 )
 
@@ -418,49 +425,90 @@ func previewLoop(c GalvoCalib, shape string, sizeMM float64) []previewPt {
 	}
 }
 
-// markStepDAC 雕刻 mark 每步 DAC 距離：與 speedWord 成正比 (450 → 112 DAC ≈ 0.22 mm)
+// markStepDAC 雕刻 mark 每步 DAC 距離：speedWord / 4，上限 64 DAC (≈ 0.12 mm)、下限 16 DAC；
+// 速度以步點密度調變，小模組 QR 不會被一步跨過
 func markStepDAC(speedWord uint16) float64 {
-	return math.Max(16, math.Min(1024, float64(speedWord)/4.0))
+	return math.Max(16, math.Min(markMaxStepDAC, float64(speedWord)/4.0))
 }
 
-// markProgram 把雕刻項目轉成 12-byte 直接指令序列 (不含開頭設定 / 結尾收尾)：
-// jump = 雷射關 + 插值 GotoXY + 3 次停留；mark = 雷射開 + 依長度與速度插值 GotoXY + 2 次停留；
-// 由 mark 轉 jump 或路徑結束時一定先 LaserSignalOff。起點為中心 (0x8000, 0x8000)。
+func gotoOp(x, y uint16) []uint16 { return []uint16{opGotoXY, x, y} }
+
+func holdOp(x, y uint16, dwell time.Duration, minRepeats int) []uint16 {
+	return []uint16{opHostHold, x, y, uint16(dwell / time.Microsecond), uint16(minRepeats)}
+}
+
+// markProgram 把雕刻項目轉成 12-byte 直接指令序列 (不含開頭設定 / 結尾收尾)，起點為中心 (0x8000, 0x8000)：
+//   - jump：雷射關 → 每步 ≤ 512 DAC 插值 GotoXY；距離 > 500 DAC 時在終點以 opHostHold 停留 2.5 ms (≥ 12 次)，
+//     否則停留 3 次 → 振鏡完全靜止後才開光 (避免左緣 finder pattern 被削掉 / 變形)
+//   - mark：LaserSignalOn → 起點重複 4 次 (光纖建立脈衝能量) → 每步 ≤ 64 DAC 插值 GotoXY、頂點停留 2 次
+//   - 由 mark 轉 jump 或路徑結束：終點重複 3 次 → LaserSignalOff
 func markProgram(items []lmcItem, speedWord uint16) [][]uint16 {
 	prog := [][]uint16{{opLaserSignalOff}}
 	laserOn := false
 	curX, curY := uint16(lmcCenter), uint16(lmcCenter)
 	mStep := markStepDAC(speedWord)
-	for _, it := range items {
+	laserOff := func() {
+		for i := 0; i < laserOffDwell; i++ {
+			prog = append(prog, gotoOp(curX, curY))
+		}
+		prog = append(prog, []uint16{opLaserSignalOff})
+		laserOn = false
+	}
+	jumpTo := func(x, y uint16, brake bool) {
+		dist := math.Hypot(float64(x)-float64(curX), float64(y)-float64(curY))
+		hold := brake && dist > jumpHoldMinDAC
 		b := newPath(curX, curY)
+		dwell := jumpDwell
+		if hold {
+			dwell = 1
+		}
+		b.lineTo(x, y, stepsFor(curX, curY, x, y, jumpStepDAC, jumpMaxSteps), dwell)
+		for _, p := range b.pts {
+			prog = append(prog, gotoOp(p[0], p[1]))
+		}
+		if hold {
+			prog = append(prog, holdOp(x, y, jumpHoldDwell, jumpHoldRepeats))
+		}
+		curX, curY = x, y
+	}
+	for _, it := range items {
 		if it.mark {
 			if !laserOn {
 				prog = append(prog, []uint16{opLaserSignalOn})
 				laserOn = true
+				for i := 0; i < laserOnDwell; i++ {
+					prog = append(prog, gotoOp(curX, curY))
+				}
 			}
+			b := newPath(curX, curY)
 			b.lineTo(it.x, it.y, stepsFor(curX, curY, it.x, it.y, mStep, markMaxSteps), markDwell)
+			for _, p := range b.pts {
+				prog = append(prog, gotoOp(p[0], p[1]))
+			}
+			curX, curY = it.x, it.y
 		} else {
 			if laserOn {
-				prog = append(prog, []uint16{opLaserSignalOff})
-				laserOn = false
+				laserOff()
 			}
-			b.lineTo(it.x, it.y, stepsFor(curX, curY, it.x, it.y, jumpStepDAC, jumpMaxSteps), jumpDwell)
+			jumpTo(it.x, it.y, true)
 		}
-		for _, p := range b.pts {
-			prog = append(prog, []uint16{opGotoXY, p[0], p[1]})
-		}
-		curX, curY = it.x, it.y
 	}
 	if laserOn {
-		prog = append(prog, []uint16{opLaserSignalOff})
+		laserOff()
 	}
-	// 雷射關閉後平滑回中心
-	b := newPath(curX, curY)
-	b.lineTo(lmcCenter, lmcCenter, stepsFor(curX, curY, lmcCenter, lmcCenter, jumpStepDAC, jumpMaxSteps), jumpDwell)
-	for _, p := range b.pts {
-		prog = append(prog, []uint16{opGotoXY, p[0], p[1]})
-	}
+	jumpTo(lmcCenter, lmcCenter, false) // 雷射已關、之後不再開光：平滑回中心，不需煞車停留
 	return prog
+}
+
+// execHold 執行 opHostHold：持續送 opGotoXY 直到經過 dwell 且至少 minRepeats 次
+func execHold(h lmcCmdr, x, y uint16, dwell time.Duration, minRepeats int) error {
+	t0 := time.Now()
+	for n := 0; n < minRepeats || time.Since(t0) < dwell; n++ {
+		if _, err := h.cmd(opGotoXY, x, y); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type shapeMarkParams struct {
@@ -549,11 +597,23 @@ func clampPowerSpeed(powerPct float64, speedWord uint16) (uint16, uint16) {
 	return uint16(math.Round((powerPct / 100.0) * 4095.0)), speedWord
 }
 
-// qrMarkItems 與 driver_windows.go ExecuteQRCodeMark 相同：合併閉合輪廓 + (選用) 弓字形 hatch
+// qrMarkItems 與 driver_windows.go ExecuteQRCodeMark 相同：外框 + 合併閉合輪廓 + (選用) X + Y 交叉弓字形 hatch
 func qrMarkItems(c GalvoCalib, req QRVectorRequest, vec QRVectorResponse) []lmcItem {
 	scaleX, scaleY := clampScale(req.ScaleX), clampScale(req.ScaleY)
 	half := vec.OverallMM / 2.0
 	var items []lmcItem
+	// 外框：先刻 OverallMM × OverallMM (= size_mm) 1:1 邊界框 (quiet zone 在框內)，同時預熱雷射再進入左上 finder pattern
+	if !req.NoBorder && vec.OverallMM > 0 {
+		corner := func(px, py float64) (uint16, uint16) {
+			return c.mmToGalvoDAC((px-half)*scaleX, (half-py)*scaleY, false)
+		}
+		fx, fy := corner(0, 0)
+		items = append(items, lmcItem{x: fx, y: fy})
+		for _, p := range [][2]float64{{vec.OverallMM, 0}, {vec.OverallMM, vec.OverallMM}, {0, vec.OverallMM}, {0, 0}} {
+			x, y := corner(p[0], p[1])
+			items = append(items, lmcItem{mark: true, x: x, y: y})
+		}
+	}
 	for _, poly := range vec.ContoursMM {
 		if len(poly) < 3 {
 			continue
@@ -567,48 +627,11 @@ func qrMarkItems(c GalvoCalib, req QRVectorRequest, vec QRVectorResponse) []lmcI
 		items = append(items, lmcItem{mark: true, x: x0, y: y0})
 	}
 
-	hatchStep := req.HatchStepMM
-	if hatchStep > 0 && hatchStep < 0.02 {
-		hatchStep = 0.02
-	}
-	if hatchStep <= 0 {
-		return items
-	}
-	mat, _, _, err := encodePureQR(strings.TrimSpace(req.Text), req.ECC)
-	if err != nil {
-		return items
-	}
-	n := mat.size
-	m := vec.ModuleMM
-	q := float64(vec.QuietZone) * m
-	linesPerMod := int(math.Max(1, math.Round(m/hatchStep)))
-	dirFlip := false
-	for r := 0; r < n; r++ {
-		for sub := 0; sub < linesPerMod; sub++ {
-			yTop := q + (float64(r)+(float64(sub)+0.5)/float64(linesPerMod))*m
-			yPhys := (half - yTop) * scaleY
-			for col := 0; col < n; {
-				if !mat.modules[r][col] {
-					col++
-					continue
-				}
-				end := col
-				for end+1 < n && mat.modules[r][end+1] {
-					end++
-				}
-				xL := (q + float64(col)*m - half) * scaleX
-				xR := (q + float64(end+1)*m - half) * scaleX
-				lx, ly := c.mmToGalvoDAC(xL, yPhys, false)
-				rx, ry := c.mmToGalvoDAC(xR, yPhys, false)
-				if !dirFlip {
-					items = append(items, lmcItem{x: lx, y: ly}, lmcItem{mark: true, x: rx, y: ry})
-				} else {
-					items = append(items, lmcItem{x: rx, y: ry}, lmcItem{mark: true, x: lx, y: ly})
-				}
-				col = end + 1
-			}
-			dirFlip = !dirFlip
-		}
+	// 填充：GenerateQRVector 已產生 X + Y 交叉 (或僅 X) 弓字形線段；每段 = jump 到起點 + mark 到終點
+	for _, seg := range vec.HatchMM {
+		ax, ay := c.mmToGalvoDAC((seg[0][0]-half)*scaleX, (half-seg[0][1])*scaleY, false)
+		bx, by := c.mmToGalvoDAC((seg[1][0]-half)*scaleX, (half-seg[1][1])*scaleY, false)
+		items = append(items, lmcItem{x: ax, y: ay}, lmcItem{mark: true, x: bx, y: by})
 	}
 	return items
 }
@@ -828,6 +851,9 @@ func decodeLMCResult(b []byte) tagResult {
 
 // cmd 送出 12-byte 指令並讀回回應 (對應 LMCMIO.dll MIO_Cmd)
 func (h *lmcHandle) cmd(op uint16, p ...uint16) (tagResult, error) {
+	if op >= opHostHold {
+		return tagResult{}, fmt.Errorf("0x%04X 是主機端虛擬指令，不可送到控制卡", op)
+	}
 	if op == opForbiddenExecList {
 		return tagResult{}, fmt.Errorf("opExecuteList (0x0005) 已停用：會讓控制卡鎖死在 0x0226")
 	}
@@ -1195,11 +1221,41 @@ func (d *UsbLmcDriver) StartShapePreview(shape string, sizeMM float64, speedPara
 	return nil
 }
 
-// markSetup：Reset → EnableLaser → SetControlMode(1) → ResetList → 功率 DAC → PWM → Out4 → MO 開
-func markSetup(h lmcCmdr, powerWord uint16) error {
+// PWM 頻率：opSetPwmHalfPeriod(0x001e) 參數 = 半週期 tick 數，時脈 20,000 tick·kHz (40 MHz / 2)
+//
+//	halfPeriod = 20000 / freqKHz → 20 kHz = 1000 (實機驗證預設)；夾限 200..5000 = 100..4 kHz
+const (
+	pwmTicksKHz    = 20000.0
+	pwmHalfDefault = 1000 // 20 kHz
+	pwmHalfMin     = 200  // 100 kHz
+	pwmHalfMax     = 5000 // 4 kHz
+	pwmPulseWidth  = 200
+)
+
+// pwmHalfPeriod freq_khz → opSetPwmHalfPeriod 參數；未設定 (<= 0) = 1000 (20 kHz)
+func pwmHalfPeriod(freqKHz float64) uint16 {
+	if !(freqKHz > 0) {
+		return pwmHalfDefault
+	}
+	return uint16(clampInt(int(math.Round(pwmTicksKHz/freqKHz)), pwmHalfMin, pwmHalfMax))
+}
+
+// markHalfPeriod freq_khz 優先；否則 freq_word 視為原始半週期 word (與 driver_windows.go 相同，預設 1000)
+func markHalfPeriod(freqKHz float64, freqWord uint16) uint16 {
+	if freqKHz > 0 {
+		return pwmHalfPeriod(freqKHz)
+	}
+	if freqWord == 0 {
+		return pwmHalfDefault
+	}
+	return uint16(clampInt(int(freqWord), pwmHalfMin, pwmHalfMax))
+}
+
+// markSetup：Reset → EnableLaser → SetControlMode(1) → ResetList → 功率 DAC → PWM 半週期 / 脈寬 → Out4 → MO 開
+func markSetup(h lmcCmdr, powerWord, halfPeriod uint16) error {
 	if err := runCmds(h,
 		[]uint16{opReset}, []uint16{opEnableLaser}, []uint16{opSetControlMode, 1}, []uint16{opResetList},
-		[]uint16{opWriteAnalogPort1, powerWord}, []uint16{opSetPwmHalfPeriod, 1000}, []uint16{opSetPwmPulseWidth, 200},
+		[]uint16{opWriteAnalogPort1, powerWord}, []uint16{opSetPwmHalfPeriod, halfPeriod}, []uint16{opSetPwmPulseWidth, pwmPulseWidth},
 		[]uint16{opWritePort, outPortIdle, 0}, []uint16{opIPGOpenMO, 1},
 	); err != nil {
 		return err
@@ -1222,12 +1278,18 @@ func (d *UsbLmcDriver) finishMark(h lmcCmdr) {
 }
 
 // markOn 在已開啟的控制卡上執行：設定 → 直接指令雕刻程式 → 收尾
-func (d *UsbLmcDriver) markOn(h lmcCmdr, powerWord uint16, prog [][]uint16) error {
+func (d *UsbLmcDriver) markOn(h lmcCmdr, powerWord, halfPeriod uint16, prog [][]uint16) error {
 	err := func() error {
-		if err := markSetup(h, powerWord); err != nil {
+		if err := markSetup(h, powerWord, halfPeriod); err != nil {
 			return err
 		}
 		for _, c := range prog {
+			if c[0] == opHostHold {
+				if err := execHold(h, c[1], c[2], time.Duration(c[3])*time.Microsecond, int(c[4])); err != nil {
+					return err
+				}
+				continue
+			}
 			if _, err := h.cmd(c[0], c[1:]...); err != nil {
 				return err
 			}
@@ -1245,7 +1307,7 @@ func (d *UsbLmcDriver) markOn(h lmcCmdr, powerWord uint16, prog [][]uint16) erro
 }
 
 // runMark 以 12-byte 直接指令雕刻 (不使用清單封包 / ExecuteList)
-func (d *UsbLmcDriver) runMark(items []lmcItem, powerWord, speedWord uint16) error {
+func (d *UsbLmcDriver) runMark(items []lmcItem, powerWord, speedWord, halfPeriod uint16) error {
 	if err := d.emissionGate(); err != nil {
 		return err
 	}
@@ -1254,7 +1316,7 @@ func (d *UsbLmcDriver) runMark(items []lmcItem, powerWord, speedWord uint16) err
 	}
 	prog := markProgram(items, speedWord)
 	d.stopFlag.Store(true) // 停止進行中的紅光預覽
-	return d.withDevice(func(h *lmcHandle) error { return d.markOn(h, powerWord, prog) })
+	return d.withDevice(func(h *lmcHandle) error { return d.markOn(h, powerWord, halfPeriod, prog) })
 }
 
 func (d *UsbLmcDriver) ExecuteLaserMark(req MarkRequest) error {
@@ -1262,10 +1324,16 @@ func (d *UsbLmcDriver) ExecuteLaserMark(req MarkRequest) error {
 		return err
 	}
 	p := shapeMarkItems(d.calib, req)
-	return d.runMark(p.items, p.powerWord, p.speedWord)
+	return d.runMark(p.items, p.powerWord, p.speedWord, markHalfPeriod(req.FreqKHz, req.FreqWord))
 }
 
+// qrMarkMinQuiet 雕刻用 QR 最小 quiet zone (模組數)；0 = 產生器預設 4
+const qrMarkMinQuiet = 2
+
 func (d *UsbLmcDriver) ExecuteQRCodeMark(req QRVectorRequest) (QRVectorResponse, error) {
+	if req.QuietZone > 0 && req.QuietZone < qrMarkMinQuiet {
+		req.QuietZone = qrMarkMinQuiet
+	}
 	vec := GenerateQRVector(req)
 	if !vec.OK {
 		return vec, fmt.Errorf("%s", vec.Error)
@@ -1274,7 +1342,7 @@ func (d *UsbLmcDriver) ExecuteQRCodeMark(req QRVectorRequest) (QRVectorResponse,
 		return vec, err
 	}
 	powerWord, speedWord := clampPowerSpeed(req.PowerPct, req.SpeedWord)
-	return vec, d.runMark(qrMarkItems(d.calib, req, vec), powerWord, speedWord)
+	return vec, d.runMark(qrMarkItems(d.calib, req, vec), powerWord, speedWord, pwmHalfPeriod(req.FreqKHz))
 }
 
 func (d *UsbLmcDriver) ExecuteVectorMark(req VectorMarkRequest) error {
@@ -1286,5 +1354,5 @@ func (d *UsbLmcDriver) ExecuteVectorMark(req VectorMarkRequest) error {
 		return err
 	}
 	powerWord, speedWord := clampPowerSpeed(req.PowerPct, req.SpeedWord)
-	return d.runMark(items, powerWord, speedWord)
+	return d.runMark(items, powerWord, speedWord, pwmHalfPeriod(req.FreqKHz))
 }

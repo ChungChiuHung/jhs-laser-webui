@@ -41,6 +41,7 @@ ScaleY    float64 `json:"scale_y"`
 PowerPct  float64 `json:"power_pct"`
 SpeedWord uint16  `json:"speed_word"`
 FreqWord  uint16  `json:"freq_word"`
+FreqKHz   float64 `json:"freq_khz"` // > 0 時優先 (4..100 kHz → opSetPwmHalfPeriod = 20000 / kHz)
 }
 
 type VectorPolyline struct {
@@ -57,6 +58,7 @@ ScaleX      float64          `json:"scale_x"`
 ScaleY      float64          `json:"scale_y"`
 PowerPct    float64          `json:"power_pct"`
 SpeedWord   uint16           `json:"speed_word"`
+FreqKHz     float64          `json:"freq_khz"` // 0 = 20 kHz
 }
 
 type LaserController interface {

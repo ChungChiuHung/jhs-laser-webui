@@ -46,7 +46,7 @@ TimeoutSec  int
 }
 
 func parseQRReqFromHTTP(r *http.Request) QRVectorRequest {
-var req QRVectorRequest
+req := QRVectorRequest{HatchStepMM: -1} // -1 = 未指定 → qrDefaultHatchMM；明確 0 = 僅外框
 if r.Method == http.MethodPost && r.Body != nil {
 _ = json.NewDecoder(r.Body).Decode(&req)
 }
@@ -70,10 +70,25 @@ req.QuietZone = i
 if v := q.Get("ecc"); v != "" {
 req.ECC = v
 }
+if v := q.Get("no_border"); v == "1" || v == "true" {
+req.NoBorder = true
+}
 if v := q.Get("hatch_step_mm"); v != "" {
 if f, err := strconv.ParseFloat(v, 64); err == nil {
 req.HatchStepMM = f
 }
+}
+if v := q.Get("freq_khz"); v != "" {
+if f, err := strconv.ParseFloat(v, 64); err == nil {
+req.FreqKHz = f
+}
+}
+if v := q.Get("cross_hatch"); v != "" {
+on := !(v == "0" || v == "false")
+req.CrossHatch = &on
+}
+if req.HatchStepMM < 0 {
+req.HatchStepMM = qrDefaultHatchMM
 }
 if v := q.Get("power_pct"); v != "" {
 if f, err := strconv.ParseFloat(v, 64); err == nil {

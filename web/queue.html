@@ -40,6 +40,22 @@
   .b-failed { background: var(--morandi-terra-soft); color: #E29494; }
   .card .acts { margin-top: 10px; display: flex; gap: 8px; }
   .mini { padding: 10px 14px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--bg-elevated); color: var(--text-primary); font-size: 14px; cursor: pointer; }
+  .msel { display: flex; gap: 8px; padding: 0 12px 8px; align-items: center; flex-wrap: wrap; }
+  .msel .cnt { padding: 6px 12px; border-radius: 999px; font-size: 13px; font-weight: 600; background: var(--bg-elevated); color: var(--text-secondary); border: 1px solid var(--border-subtle); }
+  .msel .cnt.on { background: var(--morandi-sage-soft); color: #8EC2AE; border-color: var(--morandi-sage); }
+  .msel .grow { flex: 1; }
+  .card .head { display: flex; align-items: flex-start; gap: 10px; }
+  .card .head .main { flex: 1; min-width: 0; }
+  .ck { display: flex; align-items: center; justify-content: center; width: 40px; height: 40px; margin: -8px 0 -8px -8px; flex: none; cursor: pointer; }
+  .ck input { width: 24px; height: 24px; cursor: pointer; accent-color: var(--morandi-sage); }
+  .card.chk { border-color: var(--morandi-blue); }
+  .pbadge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-family: var(--font-mono); background: var(--morandi-blue-soft); color: #9DB8D1; border: 1px solid var(--morandi-blue); }
+  .pchecks { grid-column: 1/-1; display: flex; gap: 18px; flex-wrap: wrap; margin-top: 2px; }
+  .pchecks label { display: flex; align-items: center; gap: 8px; font-size: 14px; color: var(--text-secondary); cursor: pointer; }
+  .pchecks input { width: 22px; height: 22px; }
+  .pnote { grid-column: 1/-1; font-size: 12px; color: var(--text-muted); }
+  .btn-batch { width: 100%; margin-top: 12px; min-height: 48px; border-radius: var(--radius-md); font-size: 15px; font-weight: 700; cursor: pointer; background: var(--morandi-blue-soft); color: var(--text-primary); border: 1px solid var(--morandi-blue); }
+  .btn-batch:disabled { opacity: .45; cursor: not-allowed; }
   .empty { text-align: center; color: var(--text-muted); padding: 40px 0; }
   .toolbar-foot { padding: 8px 12px; border-top: 1px solid var(--border-subtle); display: flex; justify-content: space-between; align-items: center; }
 
@@ -94,6 +110,12 @@
         <button class="tab on" id="tabP" onclick="setTab('pending')">待打標 (0)</button>
         <button class="tab" id="tabD" onclick="setTab('done')">已完成 (0)</button>
       </div>
+      <div class="msel" id="msel">
+        <button class="mini" onclick="checkPending()">全選待列印</button>
+        <button class="mini" onclick="clearChecks()">取消勾選</button>
+        <span class="cnt" id="selCnt">已選 0 筆</span><span class="grow"></span>
+        <button class="mini" id="btnBatchOpen" onclick="openBatch()" disabled>⚙️ 設定參數 →</button>
+      </div>
       <div class="list" id="list"></div>
       <div class="toolbar-foot" id="foot" style="display:none">
         <span style="font-size:13px;color:var(--text-muted)">已完成項目</span>
@@ -120,7 +142,7 @@
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const S = { items: [], tab: 'pending', filter: '', sel: null, qr: null, preview: false, marking: false, hw: {} };
+const S = { items: [], tab: 'pending', filter: '', sel: null, qr: null, preview: false, marking: false, hw: {}, checked: new Set() };
 const STATUS_TXT = { pending: '待打標', active: '作業中', done: '已完成', failed: '失敗' };
 try { $('autoNext').checked = localStorage.getItem('jhs_autonext') !== '0'; } catch (e) {}
 $('autoNext').onchange = () => { try { localStorage.setItem('jhs_autonext', $('autoNext').checked ? '1' : '0'); } catch (e) {} };
@@ -142,6 +164,7 @@ async function refresh() {
   const j = await api('/api/queue').catch(() => null);
   if (!j || !j.items) { $('conn').className = 'pill pill-terra'; $('conn').textContent = '服務離線'; return; }
   S.items = j.items; S.hw = j.hardware || {};
+  for (const id of [...S.checked]) { const it = S.items.find(i => i.id === id); if (!it || it.status === 'done') S.checked.delete(id); }
   S.preview = !!S.hw.preview_active && S.preview;
   if (!S.hw.preview_active) S.preview = false;
   const sim = S.hw.simulation;
@@ -153,6 +176,7 @@ async function refresh() {
   if (!S.sel && j.selected && !refresh.init && window.matchMedia('(min-width:768px)').matches) await selectItem(j.selected.id, true);
   refresh.init = true;
   renderList(); renderPreviewBtn();
+  if (!S.sel && S.checked.size && !$('pSize')) renderBatchOnly();
 }
 
 function visible() {
@@ -163,17 +187,53 @@ function visible() {
 function renderList() {
   const arr = visible();
   $('foot').style.display = S.tab === 'done' && arr.length ? 'flex' : 'none';
+  $('msel').style.display = S.tab === 'done' ? 'none' : 'flex';
+  renderChecks();
   if (!arr.length) { $('list').innerHTML = `<div class="empty">${S.filter ? '找不到符合的批號' : (S.tab === 'done' ? '尚無已完成項目' : '佇列是空的，請在 Odoo 批號清單派送')}</div>`; return; }
   $('list').innerHTML = arr.map(it => `
-    <div class="card ${S.sel === it.id ? 'sel' : ''}" onclick="selectItem('${esc(it.id)}')">
+    <div class="card ${S.sel === it.id ? 'sel' : ''} ${S.checked.has(it.id) ? 'chk' : ''}" onclick="selectItem('${esc(it.id)}')">
+      <div class="head">${it.status !== 'done' ? `<label class="ck" onclick="event.stopPropagation()"><input type="checkbox" ${S.checked.has(it.id) ? 'checked' : ''} onclick="event.stopPropagation()" onchange="toggleCheck('${esc(it.id)}', this.checked)" aria-label="勾選 ${esc(it.lot_name)}"></label>` : ''}
+      <div class="main">
       <div class="row"><span class="lot">${esc(it.lot_name)}</span><span class="badge b-${it.status}">${STATUS_TXT[it.status] || it.status}</span></div>
       <div class="prod">${esc(it.product_name)}</div>
       <div class="cust">${esc(it.customer_name) || '—'}</div>
-      <div style="margin-top:8px">${it.material ? `<span class="tag">${esc(it.material)}</span>` : ''}<span class="tag">${esc(it.size_mm)} mm</span></div>
+      <div style="margin-top:8px">${it.material ? `<span class="tag">${esc(it.material)}</span>` : ''}${it.params_customized ? `<span class="pbadge" title="已綁定自訂參數">${esc(paramBadge(it))}</span>` : `<span class="tag">${esc(it.size_mm)} mm</span>`}</div>
+      </div></div>
       ${it.last_error ? `<div style="color:#E29494;font-size:13px;margin-top:6px">⚠ ${esc(it.last_error)}</div>` : ''}
       <div class="url">${esc(it.trace_url)}</div>
       ${it.status === 'done' ? `<div class="acts"><button class="mini" onclick="event.stopPropagation();requeue('${esc(it.id)}')">↺ 重新打標</button><button class="mini" onclick="event.stopPropagation();del('${esc(it.id)}')">🗑 刪除</button></div>` : ''}
     </div>`).join('');
+}
+function paramBadge(it) {
+  return `⚙️ ${it.size_mm}mm | P:${it.power_pct}% | S:${it.speed_word} | ${it.hatch_step_mm > 0 ? it.hatch_step_mm + 'mm | ' + (it.cross_hatch === false ? 'X' : 'X+Y') : '僅外框'}` +
+    (it.no_border ? ' | 無框' : '') + (it.freq_khz ? ` | ${it.freq_khz}kHz` : '');
+}
+function toggleCheck(id, on) { on ? S.checked.add(id) : S.checked.delete(id); renderList(); if (!S.sel) renderBatchOnly(); }
+function checkPending() { visible().forEach(it => { if (it.status !== 'done') S.checked.add(it.id); }); renderList(); if (!S.sel) renderBatchOnly(); }
+function clearChecks() { S.checked.clear(); renderList(); if (!S.sel) renderBatchOnly(); }
+function renderChecks() {
+  const n = S.checked.size;
+  $('selCnt').textContent = `已選 ${n} 筆`; $('selCnt').classList.toggle('on', n > 0);
+  $('btnBatchOpen').disabled = n === 0;
+  const b = $('btnBatch'); if (b) { b.disabled = n === 0 || S.marking; b.textContent = `📌 批次套用參數至已勾選項目 (${n})`; }
+}
+function openBatch() {
+  if (!S.sel) renderBatchOnly(); else { const d = $('pDetails'); if (d) d.open = true; }
+  $('wb').classList.add('view-mark');
+  const b = $('btnBatch'); if (b) b.scrollIntoView({ block: 'nearest' });
+}
+// 未開啟任何單筆時：右側只顯示批次參數面板，預設值取第一筆勾選項目
+function renderBatchOnly() {
+  if (S.sel) return;
+  const mb = $('mbody');
+  if (S.checked.size && mb.dataset.mode === 'batch' && $('pSize')) { renderChecks(); return; }  // 保留操作員正在輸入的值
+  mb.dataset.mode = S.checked.size ? 'batch' : '';
+  if (!S.checked.size) { $('mbody').innerHTML = '<div class="placeholder">請從左側／第 1 頁選擇一筆待打標批號</div>'; $('actionbar').style.display = 'none'; return; }
+  const first = S.items.find(i => S.checked.has(i.id)) || {};
+  $('actionbar').style.display = 'none';
+  $('mbody').innerHTML = `<div class="info"><div class="lot" style="font-size:20px">批次參數設定</div>
+    <div class="meta">設定一組雷射參數並套用到左側已勾選的項目；套用後各項目打標時直接使用綁定參數。</div></div>` + paramsPanel(first, true);
+  bindParams(); psum(); renderChecks();
 }
 function setTab(t) { S.tab = t; $('tabP').classList.toggle('on', t === 'pending'); $('tabD').classList.toggle('on', t === 'done'); renderList(); }
 $('q').addEventListener('input', e => { S.filter = e.target.value; renderList(); });
@@ -200,6 +260,7 @@ function backToQueue() {
 
 function renderMark(it) {
   $('actionbar').style.display = 'flex';
+  $('mbody').dataset.mode = 'item';
   const qr = S.qr || {};
   $('mbody').innerHTML = `
     <div class="info"><div class="lot">${esc(it.lot_name)}</div>
@@ -208,24 +269,54 @@ function renderMark(it) {
     <div class="qrbox" id="qrbox">${qr.ok ? `<img alt="QR" src="data:image/svg+xml;utf8,${encodeURIComponent(qr.svg)}">` : esc(qr.error || '')}</div>
     <div class="qrmeta"><span id="qrdim">${qr.ok ? `${qr.overall_mm} × ${qr.overall_mm} mm（${qr.module_count}×${qr.module_count} 模組）` : ''}</span><br>
       <a href="${esc(it.trace_url)}" target="_blank" rel="noopener">${esc(it.trace_url)}</a></div>
-    <details class="params"><summary>快速參數：<span id="psum"></span>（點擊調整）</summary>
-      <div class="pgrid">
-        <div><label>尺寸 mm</label><input type="number" id="pSize" step="0.5" min="3" max="95" value="${it.size_mm}"></div>
-        <div><label>功率 %</label><input type="number" id="pPow" step="1" min="1" max="100" value="${it.power_pct}"></div>
-        <div><label>速度</label><input type="number" id="pSpd" step="10" min="1" value="${it.speed_word}"></div>
-        <div style="grid-column:1/-1"><label>填充線間距 mm</label><input type="number" id="pHat" step="0.01" min="0.005" value="${it.hatch_step_mm}"></div>
-      </div></details>`;
-  ['pSize','pPow','pSpd','pHat'].forEach(i => $(i).addEventListener('input', paramsChanged));
+    ${paramsPanel(it, S.checked.size > 0)}`;
+  bindParams();
   psum(); renderPreviewBtn();
 }
-const psum = () => { if ($('psum')) $('psum').textContent = `${$('pSize').value} mm · ${$('pPow').value}% · ${$('pSpd').value}`; };
-function params() { return { size_mm: +$('pSize').value, power_pct: +$('pPow').value, speed_word: +$('pSpd').value, hatch_step_mm: +$('pHat').value }; }
+function paramsPanel(it, open) {
+  const v = x => esc(x == null ? '' : x);
+  return `<details class="params" id="pDetails" ${open ? 'open' : ''}><summary>雷射參數：<span id="psum"></span>（點擊調整）${it.params_customized ? ' <span class="pbadge">已綁定</span>' : ''}</summary>
+      <div class="pgrid">
+        <div><label>尺寸 (mm)</label><input type="number" id="pSize" step="0.5" min="1" max="95" value="${v(it.size_mm)}"></div>
+        <div><label>功率 (%)</label><input type="number" id="pPow" step="1" min="1" max="100" value="${v(it.power_pct)}"></div>
+        <div><label>速度</label><input type="number" id="pSpd" step="10" min="1" value="${v(it.speed_word)}"></div>
+        <div style="grid-column:span 2"><label>填充間距 (mm，0 = 僅外框)</label><input type="number" id="pHat" step="0.01" min="0" value="${v(it.hatch_step_mm)}"></div>
+        <div><label>頻率 (kHz，4–100)</label><input type="number" id="pFreq" step="1" min="4" max="100" value="${it.freq_khz ? v(it.freq_khz) : ''}" placeholder="20"></div>
+        <div class="pchecks">
+          <label><input type="checkbox" id="pX" ${it.cross_hatch === false ? '' : 'checked'}> X+Y 十字交叉掃描 (Cross-Hatch)</label>
+          <label><input type="checkbox" id="pB" ${it.no_border ? '' : 'checked'}> 外框邊界 (Border)</label>
+        </div>
+        <div class="pnote">頻率 4–100 kHz 直接控制雷射 PWM (半週期 = 20000 ÷ kHz)；空白 = 預設 20 kHz。</div>
+      </div>
+      <button class="btn-batch" id="btnBatch" onclick="applyBatch()" disabled>📌 批次套用參數至已勾選項目 (0)</button></details>`;
+}
+function bindParams() {
+  ['pSize','pPow','pSpd','pHat','pFreq'].forEach(i => $(i).addEventListener('input', paramsChanged));
+  ['pX','pB'].forEach(i => $(i).addEventListener('change', paramsChanged));
+}
+const psum = () => { if ($('psum')) $('psum').textContent = `${$('pSize').value} mm · ${$('pPow').value}% · ${$('pSpd').value} · ${+$('pHat').value > 0 ? $('pHat').value + ' mm ' + ($('pX').checked ? 'X+Y' : 'X') : '僅外框'}${$('pB').checked ? '' : ' · 無框'}`; };
+function params() {
+  return { size_mm: +$('pSize').value, power_pct: +$('pPow').value, speed_word: +$('pSpd').value, hatch_step_mm: +$('pHat').value,
+    freq_khz: +$('pFreq').value || 0, cross_hatch: $('pX').checked, no_border: !$('pB').checked };
+}
+async function applyBatch() {
+  const ids = [...S.checked]; if (!ids.length || !$('pSize')) return;
+  const b = $('btnBatch'); b.disabled = true;
+  const j = await api('/api/queue/batch-params', { ids, ...params() }).catch(e => ({ ok: false, error: String(e) }));
+  if (!j.ok) { toast('❌ 批次套用失敗：' + (j.error || ''), 'err'); renderChecks(); return; }
+  toast(`📌 已將參數綁定至 ${j.updated} 筆` + (j.missing && j.missing.length ? `（${j.missing.length} 筆已不存在）` : ''), 'ok');
+  const selIn = S.sel && ids.includes(S.sel);
+  S.checked.clear();
+  await refresh();
+  if (selIn) await selectItem(S.sel, true);
+  else if (!S.sel) renderBatchOnly();
+}
 let pTimer;
 function paramsChanged() {
   psum(); clearTimeout(pTimer);
   pTimer = setTimeout(async () => {
     const it = S.items.find(i => i.id === S.sel); if (!it) return;
-    const p = params(); if (!(p.size_mm >= 3 && p.size_mm <= 95)) return;
+    const p = params(); if (!(p.size_mm >= 1 && p.size_mm <= 95)) return;
     const j = await api('/api/qrcode/vector?text=' + encodeURIComponent(it.trace_url || it.token || it.lot_name) + '&size_mm=' + p.size_mm);
     if (j.ok) {
       S.qr = j;
@@ -237,6 +328,7 @@ function paramsChanged() {
 }
 
 function renderPreviewBtn() {
+  renderChecks();
   const b = $('btnPrev'); if (!b) return;
   b.classList.toggle('live', S.preview);
   b.textContent = S.preview ? '⏹️ 停止紅光預覽 (定位中...)' : '🔴 紅光定位預覽（確認打標區域）';

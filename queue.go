@@ -32,9 +32,14 @@ type QueueItem struct {
 	PowerPct     float64 `json:"power_pct"`
 	SpeedWord    uint16  `json:"speed_word"`
 	HatchStepMM  float64 `json:"hatch_step_mm"`
-	CreatedAt    string  `json:"created_at"`
-	MarkedAt     string  `json:"marked_at,omitempty"`
-	LastError    string  `json:"last_error,omitempty"`
+	FreqKHz      float64 `json:"freq_khz,omitempty"`    // 雷射 PWM 頻率 4..100 kHz (0 = 20 kHz) → opSetPwmHalfPeriod
+	CrossHatch   *bool   `json:"cross_hatch,omitempty"` // nil = 預設 true (X + Y 交叉填充)
+	NoBorder     *bool   `json:"no_border,omitempty"`   // nil = 預設 false (刻外框)
+	// ParamsCustomized：操作員已在此項目綁定自訂參數 (批次套用 / 打標前調整)；Odoo 重新派送不會覆蓋
+	ParamsCustomized bool   `json:"params_customized"`
+	CreatedAt        string `json:"created_at"`
+	MarkedAt         string `json:"marked_at,omitempty"`
+	LastError        string `json:"last_error,omitempty"`
 }
 
 const (
@@ -64,11 +69,11 @@ func materialPreset(material string) laserPreset {
 	case strings.Contains(m, "SUS"), strings.Contains(m, "不鏽鋼"), strings.Contains(m, "不锈钢"), strings.Contains(m, "STAINLESS"):
 		return laserPreset{80, 800, 0.03}
 	case strings.HasPrefix(m, "AL"), strings.Contains(m, "ALUM"), strings.HasPrefix(m, "A6"), strings.HasPrefix(m, "A7"), strings.Contains(m, "鋁"), strings.Contains(m, "铝"):
-		return laserPreset{60, 1000, 0.04}
+		return laserPreset{60, 1000, qrDefaultHatchMM} // 硬質陽極鋁：X + Y 交叉填充 0.08 mm
 	case strings.Contains(m, "銅"), strings.Contains(m, "铜"), strings.HasPrefix(m, "CU"), strings.Contains(m, "BRASS"):
 		return laserPreset{90, 600, 0.03}
 	default:
-		return laserPreset{70, 900, 0.04}
+		return laserPreset{70, 900, qrDefaultHatchMM}
 	}
 }
 
@@ -180,17 +185,19 @@ func (s *QueueStore) Enqueue(in []QueueItem) (enqueued int, totalPending int, er
 			if n.TraceURL != "" {
 				ex.TraceURL = n.TraceURL
 			}
-			if n.SizeMM > 0 {
-				ex.SizeMM = n.SizeMM
-			}
-			if n.PowerPct > 0 {
-				ex.PowerPct = n.PowerPct
-			}
-			if n.SpeedWord > 0 {
-				ex.SpeedWord = n.SpeedWord
-			}
-			if n.HatchStepMM > 0 {
-				ex.HatchStepMM = n.HatchStepMM
+			if !ex.ParamsCustomized { // 操作員綁定的參數優先於 Odoo 派送值
+				if n.SizeMM > 0 {
+					ex.SizeMM = n.SizeMM
+				}
+				if n.PowerPct > 0 {
+					ex.PowerPct = n.PowerPct
+				}
+				if n.SpeedWord > 0 {
+					ex.SpeedWord = n.SpeedWord
+				}
+				if n.HatchStepMM > 0 {
+					ex.HatchStepMM = n.HatchStepMM
+				}
 			}
 			if ex.Status == stDone || ex.Status == stFailed {
 				// 重刻：重置為 pending 並移到佇列尾端
@@ -207,6 +214,7 @@ func (s *QueueStore) Enqueue(in []QueueItem) (enqueued int, totalPending int, er
 			n.ID = newID()
 		}
 		n.Status = stPending
+		n.ParamsCustomized = false
 		n.CreatedAt = now
 		n.MarkedAt, n.LastError = "", ""
 		p := materialPreset(n.Material)
@@ -318,27 +326,137 @@ func (s *QueueStore) activateLocked(it *QueueItem) {
 	it.LastError = ""
 }
 
-// UpdateParams 保存前端調整後的雷射參數。
-func (s *QueueStore) UpdateParams(id string, size, power float64, speed uint16, hatch float64) {
+// queueParams 可選的雷射參數 (nil = 不變更)
+type queueParams struct {
+	SizeMM      *float64 `json:"size_mm"`
+	PowerPct    *float64 `json:"power_pct"`
+	SpeedWord   *float64 `json:"speed_word"`
+	FreqKHz     *float64 `json:"freq_khz"`
+	HatchStepMM *float64 `json:"hatch_step_mm"`
+	CrossHatch  *bool    `json:"cross_hatch"`
+	NoBorder    *bool    `json:"no_border"`
+}
+
+func (p queueParams) empty() bool {
+	return p.SizeMM == nil && p.PowerPct == nil && p.SpeedWord == nil && p.FreqKHz == nil &&
+		p.HatchStepMM == nil && p.CrossHatch == nil && p.NoBorder == nil
+}
+
+// validate：size_mm 1..95、power_pct 1..100、speed_word 1..65535 整數、freq_khz 0 (= 20 kHz) 或 4..100、hatch_step_mm >= 0
+func (p queueParams) validate() error {
+	bad := func(name string, v float64) error { return fmt.Errorf("%s 超出範圍: %v", name, v) }
+	if v := p.SizeMM; v != nil && !(*v >= 1 && *v <= 95) {
+		return bad("size_mm (1..95)", *v)
+	}
+	if v := p.PowerPct; v != nil && !(*v >= 1 && *v <= 100) {
+		return bad("power_pct (1..100)", *v)
+	}
+	if v := p.SpeedWord; v != nil && !(*v >= 1 && *v <= 65535 && *v == float64(int(*v))) {
+		return bad("speed_word (> 0 的整數)", *v)
+	}
+	if v := p.FreqKHz; v != nil && !(*v == 0 || (*v >= 4 && *v <= 100)) {
+		return bad("freq_khz (4..100，0 = 預設 20 kHz)", *v)
+	}
+	if v := p.HatchStepMM; v != nil && !(*v >= 0 && *v <= 5) {
+		return bad("hatch_step_mm (>= 0)", *v)
+	}
+	return nil
+}
+
+// apply 寫入有指定的欄位；回傳是否有任何值改變
+func (p queueParams) apply(it *QueueItem) bool {
+	before := *it
+	if p.SizeMM != nil {
+		it.SizeMM = *p.SizeMM
+	}
+	if p.PowerPct != nil {
+		it.PowerPct = *p.PowerPct
+	}
+	if p.SpeedWord != nil {
+		it.SpeedWord = uint16(*p.SpeedWord)
+	}
+	if p.FreqKHz != nil {
+		it.FreqKHz = *p.FreqKHz
+	}
+	if p.HatchStepMM != nil {
+		it.HatchStepMM = *p.HatchStepMM
+	}
+	if p.CrossHatch != nil {
+		v := *p.CrossHatch
+		it.CrossHatch = &v
+	}
+	if p.NoBorder != nil {
+		v := *p.NoBorder
+		it.NoBorder = &v
+	}
+	boolEq := func(a, b *bool, def bool) bool {
+		av, bv := def, def
+		if a != nil {
+			av = *a
+		}
+		if b != nil {
+			bv = *b
+		}
+		return av == bv
+	}
+	return before.SizeMM != it.SizeMM || before.PowerPct != it.PowerPct || before.SpeedWord != it.SpeedWord ||
+		before.FreqKHz != it.FreqKHz || before.HatchStepMM != it.HatchStepMM ||
+		!boolEq(before.CrossHatch, it.CrossHatch, true) || !boolEq(before.NoBorder, it.NoBorder, false)
+}
+
+// UpdateParams 保存前端調整後的雷射參數 (打標 / 紅光預覽前)；有改變時標記 params_customized。
+func (s *QueueStore) UpdateParams(id string, p queueParams) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	it := s.findLocked(id)
-	if it == nil {
+	if it == nil || p.empty() {
 		return
 	}
-	if size > 0 {
-		it.SizeMM = size
+	if p.apply(it) {
+		it.ParamsCustomized = true
+		_ = s.saveLocked()
 	}
-	if power > 0 {
-		it.PowerPct = power
+}
+
+// BatchParams 把同一組參數套用到多筆項目並標記 params_customized，只寫一次 queue.json
+// (暫存檔 + rename)；寫檔失敗時還原記憶體內容，維持全有或全無。
+func (s *QueueStore) BatchParams(ids []string, p queueParams) (updated []QueueItem, missing []string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seen := map[string]bool{}
+	var backup []QueueItem
+	var targets []*QueueItem
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		it := s.findLocked(id)
+		if it == nil {
+			missing = append(missing, id)
+			continue
+		}
+		backup = append(backup, *it)
+		targets = append(targets, it)
 	}
-	if speed > 0 {
-		it.SpeedWord = speed
+	for _, it := range targets {
+		p.apply(it)
+		it.ParamsCustomized = true
 	}
-	if hatch > 0 {
-		it.HatchStepMM = hatch
+	if len(targets) == 0 {
+		return nil, missing, nil
 	}
-	_ = s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		for i, it := range targets {
+			*it = backup[i]
+		}
+		return nil, missing, err
+	}
+	for _, it := range targets {
+		updated = append(updated, *it)
+	}
+	return updated, missing, nil
 }
 
 // FinishMark 記錄打標結果；成功且 autoNext 時啟用下一筆 pending。
@@ -478,6 +596,7 @@ func qrReqFor(it QueueItem) QRVectorRequest {
 	return QRVectorRequest{
 		Text: text, SizeMM: it.SizeMM, HatchStepMM: it.HatchStepMM,
 		PowerPct: it.PowerPct, SpeedWord: it.SpeedWord,
+		CrossHatch: it.CrossHatch, NoBorder: it.NoBorder != nil && *it.NoBorder, FreqKHz: it.FreqKHz,
 	}
 }
 
@@ -575,7 +694,13 @@ func registerQueueRoutes(mux *http.ServeMux, ctl LaserController, store *QueueSt
 		}
 		switch action {
 		case "start":
-			store.UpdateParams(it.ID, size, 0, 0, 0)
+			if size != it.SizeMM {
+				if !(size >= 1 && size <= 95) {
+					writeErr(w, 400, fmt.Errorf("size_mm 超出範圍 (1..95): %v", size))
+					return
+				}
+				store.UpdateParams(it.ID, queueParams{SizeMM: &size})
+			}
 			// 紅光框以實際打標外框 (OverallMM) 為準
 			qr := GenerateQRVector(QRVectorRequest{Text: qrReqFor(it).Text, SizeMM: size})
 			frame := size
@@ -598,14 +723,32 @@ func registerQueueRoutes(mux *http.ServeMux, ctl LaserController, store *QueueSt
 
 	mux.HandleFunc("/api/queue/mark", withCORS(http.MethodPost, func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			ID          string  `json:"id"`
-			SizeMM      float64 `json:"size_mm"`
-			PowerPct    float64 `json:"power_pct"`
-			SpeedWord   uint16  `json:"speed_word"`
-			HatchStepMM float64 `json:"hatch_step_mm"`
-			AutoNext    bool    `json:"auto_next"`
+			ID          string   `json:"id"`
+			SizeMM      float64  `json:"size_mm"`
+			PowerPct    float64  `json:"power_pct"`
+			SpeedWord   uint16   `json:"speed_word"`
+			HatchStepMM *float64 `json:"hatch_step_mm"` // 明確 0 = 僅外框；省略 = 沿用綁定值
+			FreqKHz     float64  `json:"freq_khz"`
+			CrossHatch  *bool    `json:"cross_hatch"`
+			NoBorder    *bool    `json:"no_border"`
+			AutoNext    bool     `json:"auto_next"`
 		}
 		if !decodeBody(w, r, &req) {
+			return
+		}
+		// 未指定 (0 / 省略) 的欄位沿用項目已綁定的參數 (再之前才是材質預設)
+		var ov queueParams
+		nz := func(v float64) *float64 {
+			if v > 0 {
+				return &v
+			}
+			return nil
+		}
+		ov.SizeMM, ov.PowerPct, ov.FreqKHz, ov.HatchStepMM = nz(req.SizeMM), nz(req.PowerPct), nz(req.FreqKHz), req.HatchStepMM
+		ov.SpeedWord = nz(float64(req.SpeedWord))
+		ov.CrossHatch, ov.NoBorder = req.CrossHatch, req.NoBorder
+		if err := ov.validate(); err != nil {
+			writeErr(w, 400, err)
 			return
 		}
 		it, ok := store.Get(req.ID)
@@ -623,7 +766,7 @@ func registerQueueRoutes(mux *http.ServeMux, ctl LaserController, store *QueueSt
 		}
 		defer a.markMu.Unlock()
 
-		store.UpdateParams(it.ID, req.SizeMM, req.PowerPct, req.SpeedWord, req.HatchStepMM)
+		store.UpdateParams(it.ID, ov)
 		if _, err := store.Select(it.ID); err != nil {
 			writeErr(w, errCode(err), err)
 			return
@@ -651,6 +794,39 @@ func registerQueueRoutes(mux *http.ServeMux, ctl LaserController, store *QueueSt
 			out["next"] = map[string]any{"item": *next, "qr": GenerateQRVector(qrReqFor(*next))}
 		}
 		writeJSON(w, 200, out)
+	}))
+
+	// 批次綁定雷射參數：{"ids":[...], "size_mm", "power_pct", "speed_word", "freq_khz", "hatch_step_mm", "cross_hatch", "no_border"}
+	mux.HandleFunc("/api/queue/batch-params", withCORS(http.MethodPost, func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			IDs []string `json:"ids"`
+			queueParams
+		}
+		if !decodeBody(w, r, &req) {
+			return
+		}
+		if len(req.IDs) == 0 {
+			writeErr(w, 400, fmt.Errorf("ids 不可為空"))
+			return
+		}
+		if req.queueParams.empty() {
+			writeErr(w, 400, fmt.Errorf("未指定任何參數"))
+			return
+		}
+		if err := req.queueParams.validate(); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		items, missing, err := store.BatchParams(req.IDs, req.queueParams)
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		if len(items) == 0 {
+			writeJSON(w, 404, map[string]any{"ok": false, "error": errNotFound.Error(), "missing": missing})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "updated": len(items), "items": items, "missing": missing})
 	}))
 
 	// 手動改狀態 / 刪除單筆：{"id","status"} 或 {"id","action":"delete"}

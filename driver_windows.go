@@ -868,50 +868,12 @@ items = append(items, cmdItem{isMark: true, x: nx, y: ny, poly: 0})
 items = append(items, cmdItem{isMark: true, x: x0, y: y0, poly: 0})
 }
 
-// 2. 若設定填充間距 (HatchStepMM > 0)，為暗模組加入雙向弓字形平行填充線
-hatchStep := req.HatchStepMM
-if hatchStep > 0 && hatchStep < 0.02 {
-hatchStep = 0.02
-}
-if hatchStep > 0 {
-mat, _, _, err := encodePureQR(strings.TrimSpace(req.Text), req.ECC)
-if err == nil {
-n := mat.size
-m := vec.ModuleMM
-q := float64(vec.QuietZone) * m
-linesPerMod := int(math.Max(1, math.Round(m/hatchStep)))
-dirFlip := false
-for r := 0; r < n; r++ {
-for sub := 0; sub < linesPerMod; sub++ {
-yTop := q + (float64(r)+(float64(sub)+0.5)/float64(linesPerMod))*m
-yPhys := (halfOverall - yTop) * scaleY
-c := 0
-for c < n {
-if !mat.modules[r][c] {
-c++
-continue
-}
-cEnd := c
-for cEnd+1 < n && mat.modules[r][cEnd+1] {
-cEnd++
-}
-xL := (q + float64(c)*m - halfOverall) * scaleX
-xR := (q + float64(cEnd+1)*m - halfOverall) * scaleX
-lx, ly := d.mmToGalvoDAC(xL, yPhys, false)
-rx, ry := d.mmToGalvoDAC(xR, yPhys, false)
-if !dirFlip {
-items = append(items, cmdItem{isMark: false, x: lx, y: ly})
-items = append(items, cmdItem{isMark: true, x: rx, y: ry, poly: 0})
-} else {
-items = append(items, cmdItem{isMark: false, x: rx, y: ry})
-items = append(items, cmdItem{isMark: true, x: lx, y: ly, poly: 0})
-}
-c = cEnd + 1
-}
-dirFlip = !dirFlip
-}
-}
-}
+// 2. 填充：GenerateQRVector 已產生 X + Y 交叉 (或僅 X) 弓字形線段 (HatchStepMM > 0)
+for _, seg := range vec.HatchMM {
+ax, ay := d.mmToGalvoDAC((seg[0][0]-halfOverall)*scaleX, (halfOverall-seg[0][1])*scaleY, false)
+bx, by := d.mmToGalvoDAC((seg[1][0]-halfOverall)*scaleX, (halfOverall-seg[1][1])*scaleY, false)
+items = append(items, cmdItem{isMark: false, x: ax, y: ay})
+items = append(items, cmdItem{isMark: true, x: bx, y: by, poly: 0})
 }
 
 var res tagResult
