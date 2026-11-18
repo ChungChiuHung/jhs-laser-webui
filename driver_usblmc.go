@@ -425,10 +425,16 @@ func previewLoop(c GalvoCalib, shape string, sizeMM float64) []previewPt {
 	}
 }
 
-// markStepDAC 雕刻 mark 每步 DAC 距離：speedWord / 4，上限 64 DAC (≈ 0.12 mm)、下限 16 DAC；
+// markStepDAC 雕刻 mark 每步 DAC 距離：speedWord 50..800 線性對應 8..64 DAC (× 0.08)，
+// 250 → 20、380 → 30.4、450 → 36、>= 800 → 64 (上限 ≈ 0.12 mm，保留模組邊緣解析度)；
 // 速度以步點密度調變，小模組 QR 不會被一步跨過
+const (
+	markStepPerSpeed = 0.08
+	markMinStepDAC   = 8.0
+)
+
 func markStepDAC(speedWord uint16) float64 {
-	return math.Max(16, math.Min(markMaxStepDAC, float64(speedWord)/4.0))
+	return math.Max(markMinStepDAC, math.Min(markMaxStepDAC, float64(speedWord)*markStepPerSpeed))
 }
 
 func gotoOp(x, y uint16) []uint16 { return []uint16{opGotoXY, x, y} }

@@ -762,3 +762,49 @@ func TestPwmHalfPeriodFromFreq(t *testing.T) {
 		t.Fatal("opSetPwmHalfPeriod not sent")
 	}
 }
+
+// speedWord 50..800 → 8..64 DAC/步 線性；30W 預設 S:250 / 380 / 450 必須產生不同步數，且步距一律 <= 64 DAC
+func TestLMCMarkSpeedScaling(t *testing.T) {
+	for _, c := range []struct {
+		speed uint16
+		want  float64
+	}{{0, 8}, {50, 8}, {100, 8}, {250, 20}, {380, 30.4}, {450, 36}, {800, 64}, {2000, 64}} {
+		if got := markStepDAC(c.speed); math.Abs(got-c.want) > 1e-9 {
+			t.Errorf("markStepDAC(%d) = %v, want %v", c.speed, got, c.want)
+		}
+	}
+	c := defaultGalvoCalib()
+	req := QRVectorRequest{Text: "LOT-2026-11-18-0001", SizeMM: 20, HatchStepMM: 0.08}
+	vec := GenerateQRVector(req)
+	items := qrMarkItems(c, req, vec)
+	count := map[uint16]int{}
+	for _, sp := range []uint16{250, 380, 450, 800} {
+		prog := markProgram(items, sp)
+		on, n := false, 0
+		cur := [2]uint16{lmcCenter, lmcCenter}
+		for i, op := range prog {
+			switch op[0] {
+			case opLaserSignalOn:
+				on = true
+			case opLaserSignalOff:
+				on = false
+			case opGotoXY:
+				d := dist16(cur[0], cur[1], op[1], op[2])
+				if on {
+					if d > markMaxStepDAC+1 || d > markStepDAC(sp)+1 {
+						t.Fatalf("S:%d op %d: mark step %.1f DAC exceeds %.1f", sp, i, d, markStepDAC(sp))
+					}
+					if d > 0 {
+						n++
+					}
+				}
+				cur = [2]uint16{op[1], op[2]}
+			}
+		}
+		count[sp] = n
+	}
+	if !(count[250] > count[380] && count[380] > count[450] && count[450] > count[800]) {
+		t.Fatalf("mark step counts must be distinct and decreasing: %v", count)
+	}
+	t.Logf("20mm QR moving mark steps: S:250=%d S:380=%d S:450=%d S:800=%d", count[250], count[380], count[450], count[800])
+}
