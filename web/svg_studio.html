@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>SVG 與圖片轉向量打標 — JHS Laser Studio</title>
+  <title>SVG / DXF / DWG 向量打標 — JHS Laser Studio</title>
   <link rel="stylesheet" href="/morandi.css">
   <style>
     .drop-area {
@@ -15,7 +15,7 @@
       cursor: pointer;
       transition: all 0.15s;
     }
-    .drop-area:hover { border-color: var(--morandi-blue); background: rgba(108, 142, 173, 0.08); }
+    .drop-area:hover, .drop-area.dragging { border-color: var(--morandi-blue); background: rgba(108, 142, 173, 0.08); }
   </style>
 </head>
 <body>
@@ -24,7 +24,7 @@
       <div class="nav-tabs">
         <a href="/" class="nav-tab">1. 基礎圖形雕刻</a>
         <a href="/qrcode.html" class="nav-tab">2. QRCode 產生與打標</a>
-        <a href="/svg_studio.html" class="nav-tab active">3. SVG / 圖片轉向量打標</a>
+        <a href="/svg_studio.html" class="nav-tab active">3. SVG / DXF / DWG 向量打標</a>
         <a href="/diagnostics.html" class="nav-tab">4. 硬體 I/O 診斷</a>
         <a href="/queue" class="nav-tab">⚡ 溯源打標工作台</a>
       </div>
@@ -50,14 +50,17 @@
     <section class="focus-card active" id="stepCard1">
       <div>
         <h2 class="card-heading">第一步：選擇要雕刻的向量檔或點陣圖片</h2>
-        <p class="card-desc">支援直接匯入 .SVG 向量檔，或上傳 PNG / JPG / GIF 自動轉換為可雷射閉合輪廓 SVG。</p>
+        <p class="card-desc">支援 SVG / DXF / DWG 向量圖檔（DXF / DWG 依 CAD 原尺寸 1:1 換算為 mm），或上傳 PNG / JPG / GIF 自動轉換為可雷射閉合輪廓。</p>
       </div>
 
-      <div class="drop-area" onclick="document.getElementById('unifiedFile').click()">
-        <input type="file" id="unifiedFile" accept=".svg,image/svg+xml,image/png,image/jpeg,image/gif,image/webp" style="display:none" onchange="handleUnifiedFile(this.files[0])">
-        <div style="font-size:16px; font-weight:700; color:var(--text-primary);">點擊選擇檔案 (SVG / PNG / JPG / GIF)</div>
-        <div style="font-size:13px; color:var(--text-secondary); margin-top:6px;">載入後將自動進入第二步進行尺寸與輪廓預覽</div>
+      <div class="drop-area" onclick="document.getElementById('unifiedFile').click()"
+           ondragover="event.preventDefault(); this.classList.add('dragging')" ondragleave="this.classList.remove('dragging')"
+           ondrop="event.preventDefault(); this.classList.remove('dragging'); handleUnifiedFile(event.dataTransfer.files[0])">
+        <input type="file" id="unifiedFile" accept=".svg,.dxf,.dwg,image/svg+xml,image/png,image/jpeg,image/gif,image/webp" style="display:none" onchange="handleUnifiedFile(this.files[0]); this.value='';">
+        <div style="font-size:16px; font-weight:700; color:var(--text-primary);">SVG / DXF / DWG 向量圖檔上傳（或 PNG / JPG / GIF）</div>
+        <div style="font-size:13px; color:var(--text-secondary); margin-top:6px;">點擊選擇或拖曳檔案到這裡，載入後自動進入第二步預覽尺寸與輪廓</div>
       </div>
+      <div id="uploadStatus" style="font-size:14px; font-weight:600; min-height:20px;"></div>
     </section>
 
     <!-- Step 2: 預覽與尺寸/閾值微調 -->
@@ -104,6 +107,11 @@
         </div>
       </details>
 
+      <div id="cadTools" style="display:none; background:var(--bg-input); padding:12px 16px; border-radius:var(--radius-md); justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+        <span id="cadScaleText" style="font-family:var(--font-mono); font-size:13px; font-weight:600;">-</span>
+        <button class="btn btn-ghost" onclick="resetCadScale()">↺ 恢復 CAD 1:1 原尺寸</button>
+      </div>
+
       <div class="preview-canvas-box">
         <div id="vectorPreviewStage"></div>
         <div id="vectorMeta" style="font-family:var(--font-mono); font-size:12px; font-weight:600;">-</div>
@@ -133,6 +141,11 @@
         </div>
       </div>
 
+      <div class="input-box" id="vecPresetBox" style="display:none;">
+        <label for="vecPresetSelect">30W 材質快速帶入</label>
+        <select id="vecPresetSelect" onchange="applyVecPreset(this.value)"><option value="">— 自訂參數 —</option></select>
+        <div id="vecPresetPills" style="display:flex; flex-wrap:wrap; gap:8px; margin-top:10px;"></div>
+      </div>
       <div class="control-grid">
         <div class="input-box">
           <label>內部填充線距 (mm，0=僅刻輪廓)</label>
@@ -146,12 +159,21 @@
           <label>雕刻速度</label>
           <input type="number" id="vecSpeed" value="450" min="80" max="3000" step="10">
         </div>
+        <div class="input-box">
+          <label>雷射頻率 (kHz，4~100，空白 = 20)</label>
+          <input type="number" id="vecFreq" value="" min="4" max="100" step="1" placeholder="20">
+        </div>
+        <div class="input-box">
+          <label>填充方式（閉合輪廓 Even-Odd）</label>
+          <label style="display:flex; align-items:center; gap:8px; font-size:14px; margin-top:6px;"><input type="checkbox" id="vecCross" checked style="width:20px; height:20px;"> X+Y 十字交叉掃描</label>
+        </div>
       </div>
 
       <div class="action-bar">
         <button class="btn btn-ghost" onclick="goStep(2)">← 返回調整尺寸</button>
-        <button class="btn btn-terra btn-lg" id="vecMarkBtn" onclick="markVectorNow()">⚡ 執行 SVG 實際雷射打標 (F2)</button>
+        <button class="btn btn-terra btn-lg" id="vecMarkBtn" onclick="markVectorNow()">⚡ 執行向量實際雷射打標 (F2)</button>
       </div>
+      <div id="vecMarkResult" style="font-size:14px; font-weight:600; min-height:20px;"></div>
     </section>
   </div>
 
@@ -162,6 +184,10 @@
     let currentSvgStr = "";
     let polylines = [];
     let aspect = 1.0;
+    let cadInfo = null; // DXF / DWG：{ w, h }（CAD 原尺寸 mm）
+    const vecEl = id => document.getElementById(id);
+    const escHtml = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const fmtMM = v => String(Math.round(v * 100) / 100);
 
     function goStep(n) {
       for (let i = 1; i <= 3; i++) {
@@ -176,6 +202,10 @@
 
     function handleUnifiedFile(file) {
       if (!file) return;
+      vecEl('uploadStatus').textContent = '';
+      if (/\.(dxf|dwg)$/i.test(file.name)) { uploadCadFile(file); return; }
+      cadInfo = null;
+      vecEl('cadTools').style.display = 'none';
       const isSvg = file.name.toLowerCase().endsWith('.svg') || file.type === 'image/svg+xml';
       const reader = new FileReader();
       if (isSvg) {
@@ -201,6 +231,58 @@
         };
         reader.readAsDataURL(file);
       }
+    }
+
+    // DXF / DWG：交給後端 /api/cad/parse（DWG 由 dwg2dxf 轉檔），回傳 1:1 mm 折線 + 預覽 SVG
+    async function uploadCadFile(file) {
+      const status = vecEl('uploadStatus');
+      status.style.color = 'var(--text-secondary)';
+      status.textContent = '⏳ 正在解析 ' + file.name + ' …' + (/\.dwg$/i.test(file.name) ? '（DWG 需先轉換為 DXF，可能需要數秒）' : '');
+      let j;
+      try {
+        const r = await fetch('/api/cad/parse?filename=' + encodeURIComponent(file.name), {
+          method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file
+        });
+        j = await r.json().catch(() => ({ ok: false, error: 'HTTP ' + r.status }));
+      } catch (e) {
+        j = { ok: false, error: '無法連線至雷射服務：' + e };
+      }
+      if (!j.ok) {
+        status.style.color = 'var(--morandi-terra)';
+        status.textContent = '❌ ' + (j.error || '解析失敗');
+        return;
+      }
+      status.textContent = '';
+      rasterImg = null;
+      vecEl('rasterTools').style.display = 'none';
+      const w = Math.max(0.001, j.width_mm), h = Math.max(0.001, j.height_mm);
+      cadInfo = { w: j.width_mm, h: j.height_mm };
+      aspect = w / h;
+      polylines = j.polylines.map(pl => ({ closed: pl.closed, points: pl.points.map(p => [p[0] / w, p[1] / h]) }));
+      currentSvgStr = j.svg;
+      vecEl('vectorPreviewStage').innerHTML = j.svg; // 後端以數字座標產生，不含使用者文字
+      const skipped = Object.entries(j.skipped_entities || {}).map(([k, n]) => k + '×' + n).join('、');
+      vecEl('fileTypeDesc').textContent = '已匯入 ' + j.format + ' 檔：' + (j.filename || file.name) + '（原單位 ' + j.units + '）';
+      vecEl('vectorMeta').textContent = j.format + ' 原尺寸 ' + fmtMM(j.width_mm) + ' × ' + fmtMM(j.height_mm) + ' mm｜' +
+        j.polyline_count + ' 條路徑（閉合 ' + j.closed_count + ' 條可填充）' + (skipped ? '｜未支援已略過：' + skipped : '');
+      vecEl('cadTools').style.display = 'flex';
+      resetCadScale();
+      goStep(2);
+    }
+
+    function resetCadScale() {
+      if (!cadInfo) return;
+      vecEl('svgW').value = fmtMM(cadInfo.w);
+      vecEl('svgH').value = fmtMM(cadInfo.h);
+      updateCadScaleText();
+    }
+
+    function updateCadScaleText() {
+      if (!cadInfo) return;
+      const w = parseFloat(vecEl('svgW').value) || 0, h = parseFloat(vecEl('svgH').value) || 0;
+      const pct = cadInfo.w > 0 ? (w / cadInfo.w) * 100 : (h / cadInfo.h) * 100;
+      vecEl('cadScaleText').textContent = '縮放 ' + fmtMM(pct) + '%（CAD 原尺寸 ' + fmtMM(cadInfo.w) + ' × ' + fmtMM(cadInfo.h) + ' mm）' +
+        (w > 90 || h > 90 ? '　⚠ 超出 90 mm 工作區，請縮小寬度' : '');
     }
 
     function traceRaster() {
@@ -346,6 +428,7 @@
       if (axis === 'w') hEl.value = Math.round((parseFloat(wEl.value) / aspect) * 100) / 100;
       else wEl.value = Math.round((parseFloat(hEl.value) * aspect) * 100) / 100;
       if (rasterImg) traceRaster();
+      updateCadScaleText();
     }
 
     function downloadCurrentSvg() {
@@ -371,26 +454,69 @@
 
     async function markVectorNow() {
       if (!polylines.length) return;
-      const w = parseFloat(document.getElementById('svgW').value) || 25;
-      const h = parseFloat(document.getElementById('svgH').value) || 25;
-      const btn = document.getElementById('vecMarkBtn');
+      const w = parseFloat(vecEl('svgW').value) || 25;
+      const h = parseFloat(vecEl('svgH').value) || 25;
+      const btn = vecEl('vecMarkBtn'), out = vecEl('vecMarkResult');
       btn.disabled = true;
       btn.textContent = '⚡ 雷射雕刻中 (MO=1)...';
-
-      await fetch('/api/vector/mark', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          width_mm: w, height_mm: h,
-          polylines: polylines.map(pl => ({ closed: pl.closed, points: pl.points.map(p => [p[0] * w, p[1] * h]) })),
-          hatch_step_mm: parseFloat(document.getElementById('vecHatch').value) || 0,
-          scale_x: 1.0, scale_y: 1.0,
-          power_pct: parseFloat(document.getElementById('vecPower').value) || 35,
-          speed_word: parseInt(document.getElementById('vecSpeed').value, 10) || 450
-        })
-      });
-      btn.disabled = false;
-      btn.textContent = '⚡ 執行 SVG 實際雷射打標 (F2)';
+      out.style.color = 'var(--text-secondary)';
+      out.textContent = '';
+      try {
+        const r = await fetch('/api/vector/mark', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            width_mm: w, height_mm: h,
+            polylines: polylines.map(pl => ({ closed: pl.closed, points: pl.points.map(p => [p[0] * w, p[1] * h]) })),
+            hatch_step_mm: parseFloat(vecEl('vecHatch').value) || 0,
+            cross_hatch: vecEl('vecCross').checked,
+            scale_x: 1.0, scale_y: 1.0,
+            power_pct: parseFloat(vecEl('vecPower').value) || 35,
+            speed_word: parseInt(vecEl('vecSpeed').value, 10) || 450,
+            freq_khz: parseFloat(vecEl('vecFreq').value) || 0
+          })
+        });
+        const j = await r.json().catch(() => ({ ok: false, error: 'HTTP ' + r.status }));
+        out.style.color = j.ok ? 'var(--morandi-sage)' : 'var(--morandi-terra)';
+        out.textContent = j.ok
+          ? '✅ 打標完成：' + j.polyline_count + ' 條路徑、' + j.hatch_lines + ' 條填充線' + (j.cross_hatch ? '（X+Y 十字交叉）' : '')
+          : '❌ ' + (j.error || '打標失敗');
+      } catch (e) {
+        out.style.color = 'var(--morandi-terra)';
+        out.textContent = '❌ 無法連線至雷射服務：' + e;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '⚡ 執行向量實際雷射打標 (F2)';
+      }
     }
+
+    // 30W 材質快速帶入（與 QRCode 頁相同的 /api/presets；向量檔尺寸由檔案決定，不帶入 size_mm）
+    let vecPresets = [];
+    function applyVecPreset(key) {
+      const p = vecPresets.find(x => x.key === key);
+      if (p) {
+        vecEl('vecPower').value = p.power_pct; vecEl('vecSpeed').value = p.speed_word; vecEl('vecFreq').value = p.freq_khz;
+        vecEl('vecHatch').value = p.hatch_step_mm; vecEl('vecCross').checked = p.cross_hatch !== false;
+      }
+      markVecPreset(p ? key : '');
+    }
+    function markVecPreset(key) {
+      vecEl('vecPresetSelect').value = key;
+      document.querySelectorAll('#vecPresetPills button').forEach(b => { b.style.outline = b.dataset.key === key ? '2px solid var(--morandi-sage)' : ''; });
+    }
+    ['vecPower', 'vecSpeed', 'vecFreq', 'vecHatch', 'vecCross'].forEach(id => vecEl(id).addEventListener('input', () => {
+      const p = vecPresets.find(x => x.key === vecEl('vecPresetSelect').value); if (!p) return;
+      const same = +vecEl('vecPower').value === p.power_pct && +vecEl('vecSpeed').value === p.speed_word && +vecEl('vecFreq').value === p.freq_khz &&
+        +vecEl('vecHatch').value === p.hatch_step_mm && vecEl('vecCross').checked === (p.cross_hatch !== false);
+      if (!same) markVecPreset('');
+    }));
+    fetch('/api/presets').then(r => r.json()).then(j => {
+      if (!j.ok || !j.presets || !j.presets.length) return;
+      vecPresets = j.presets;
+      vecEl('vecPresetSelect').insertAdjacentHTML('beforeend', vecPresets.map(p => `<option value="${escHtml(p.key)}">${escHtml(p.label)} (${escHtml(p.summary)})</option>`).join(''));
+      vecEl('vecPresetPills').innerHTML = vecPresets.map(p =>
+        `<button type="button" class="btn btn-ghost" data-key="${escHtml(p.key)}" onclick="applyVecPreset('${escHtml(p.key)}')" style="text-align:left;">${escHtml(p.label)}<br><span style="font-family:var(--font-mono); font-size:12px; opacity:.75;">${escHtml(p.summary)}</span></button>`).join('');
+      vecEl('vecPresetBox').style.display = '';
+    }).catch(() => {});
   </script>
 </body>
 </html>

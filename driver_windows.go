@@ -1060,72 +1060,12 @@ items = append(items, cmdItem{isMark: true, x: x0, y: y0, poly: 0})
 }
 }
 
-// 2. 若啟用填充 (HatchStepMM > 0)，對閉合多邊形執行 Even-Odd 水平掃描線交點計算並生成弓字形填充線
-hatchStep := req.HatchStepMM
-if hatchStep > 0 && hatchStep < 0.03 {
-hatchStep = 0.03
-}
-if hatchStep > 0 {
-type edge struct{ x1, y1, x2, y2 float64 }
-var edges []edge
-for _, pl := range req.Polylines {
-if !pl.Closed || len(pl.Points) < 3 {
-continue
-}
-for i := 0; i < len(pl.Points); i++ {
-p1 := pl.Points[i]
-p2 := pl.Points[(i+1)%len(pl.Points)]
-if math.Abs(p1[1]-p2[1]) > 1e-6 {
-edges = append(edges, edge{p1[0], p1[1], p2[0], p2[1]})
-}
-}
-}
-
-dirFlip := false
-for y := hatchStep / 2.0; y < req.HeightMM; y += hatchStep {
-var xs []float64
-for _, e := range edges {
-if (e.y1 <= y && e.y2 > y) || (e.y2 <= y && e.y1 > y) {
-t := (y - e.y1) / (e.y2 - e.y1)
-xs = append(xs, e.x1+t*(e.x2-e.x1))
-}
-}
-if len(xs) < 2 {
-continue
-}
-// 排序交點並兩兩配對 (Even-Odd 規則自動挖空內部孔洞)
-for i := 0; i < len(xs)-1; i++ {
-for j := i + 1; j < len(xs); j++ {
-if xs[j] < xs[i] {
-xs[i], xs[j] = xs[j], xs[i]
-}
-}
-}
-yPhys := (halfH - y) * scaleY
-if !dirFlip {
-for k := 0; k+1 < len(xs); k += 2 {
-if xs[k+1]-xs[k] < 0.01 {
-continue
-}
-lx, ly := d.mmToGalvoDAC((xs[k]-halfW)*scaleX, yPhys, false)
-rx, ry := d.mmToGalvoDAC((xs[k+1]-halfW)*scaleX, yPhys, false)
-items = append(items, cmdItem{isMark: false, x: lx, y: ly})
-items = append(items, cmdItem{isMark: true, x: rx, y: ry, poly: 0})
-}
-} else {
-lastPair := (len(xs)/2)*2 - 2
-for k := lastPair; k >= 0; k -= 2 {
-if xs[k+1]-xs[k] < 0.01 {
-continue
-}
-rx, ry := d.mmToGalvoDAC((xs[k+1]-halfW)*scaleX, yPhys, false)
-lx, ly := d.mmToGalvoDAC((xs[k]-halfW)*scaleX, yPhys, false)
-items = append(items, cmdItem{isMark: false, x: rx, y: ry})
-items = append(items, cmdItem{isMark: true, x: lx, y: ly, poly: 0})
-}
-}
-dirFlip = !dirFlip
-}
+// 2. 填充：vector_hatch.go 共用的 Even-Odd 掃描線（水平；CrossHatch 時再加垂直），與 Linux usbfs 驅動完全一致
+for _, h := range vectorHatchSegments(req) {
+ax, ay := d.mmToGalvoDAC((h.x1-halfW)*scaleX, (halfH-h.y1)*scaleY, false)
+bx, by := d.mmToGalvoDAC((h.x2-halfW)*scaleX, (halfH-h.y2)*scaleY, false)
+items = append(items, cmdItem{isMark: false, x: ax, y: ay})
+items = append(items, cmdItem{isMark: true, x: bx, y: by, poly: 0})
 }
 
 if len(items) == 0 {

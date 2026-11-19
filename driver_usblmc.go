@@ -642,7 +642,7 @@ func qrMarkItems(c GalvoCalib, req QRVectorRequest, vec QRVectorResponse) []lmcI
 	return items
 }
 
-// vectorMarkItems 與 driver_windows.go ExecuteVectorMark 相同：輪廓 + Even-Odd 掃描線 hatch
+// vectorMarkItems 與 driver_windows.go ExecuteVectorMark 相同：輪廓 + vectorHatchSegments 填充
 func vectorMarkItems(c GalvoCalib, req VectorMarkRequest) ([]lmcItem, error) {
 	if len(req.Polylines) == 0 {
 		return nil, fmt.Errorf("沒有可雕刻的 SVG 向量路徑")
@@ -668,66 +668,11 @@ func vectorMarkItems(c GalvoCalib, req VectorMarkRequest) ([]lmcItem, error) {
 		}
 	}
 
-	hatchStep := req.HatchStepMM
-	if hatchStep > 0 && hatchStep < 0.03 {
-		hatchStep = 0.03
-	}
-	if hatchStep > 0 {
-		type edge struct{ x1, y1, x2, y2 float64 }
-		var edges []edge
-		for _, pl := range req.Polylines {
-			if !pl.Closed || len(pl.Points) < 3 {
-				continue
-			}
-			for i := 0; i < len(pl.Points); i++ {
-				p1 := pl.Points[i]
-				p2 := pl.Points[(i+1)%len(pl.Points)]
-				if math.Abs(p1[1]-p2[1]) > 1e-6 {
-					edges = append(edges, edge{p1[0], p1[1], p2[0], p2[1]})
-				}
-			}
-		}
-		dirFlip := false
-		for y := hatchStep / 2.0; y < req.HeightMM; y += hatchStep {
-			var xs []float64
-			for _, e := range edges {
-				if (e.y1 <= y && e.y2 > y) || (e.y2 <= y && e.y1 > y) {
-					t := (y - e.y1) / (e.y2 - e.y1)
-					xs = append(xs, e.x1+t*(e.x2-e.x1))
-				}
-			}
-			if len(xs) < 2 {
-				continue
-			}
-			for i := 0; i < len(xs)-1; i++ {
-				for j := i + 1; j < len(xs); j++ {
-					if xs[j] < xs[i] {
-						xs[i], xs[j] = xs[j], xs[i]
-					}
-				}
-			}
-			yPhys := (halfH - y) * scaleY
-			if !dirFlip {
-				for k := 0; k+1 < len(xs); k += 2 {
-					if xs[k+1]-xs[k] < 0.01 {
-						continue
-					}
-					lx, ly := c.mmToGalvoDAC((xs[k]-halfW)*scaleX, yPhys, false)
-					rx, ry := c.mmToGalvoDAC((xs[k+1]-halfW)*scaleX, yPhys, false)
-					items = append(items, lmcItem{x: lx, y: ly}, lmcItem{mark: true, x: rx, y: ry})
-				}
-			} else {
-				for k := (len(xs)/2)*2 - 2; k >= 0; k -= 2 {
-					if xs[k+1]-xs[k] < 0.01 {
-						continue
-					}
-					rx, ry := c.mmToGalvoDAC((xs[k+1]-halfW)*scaleX, yPhys, false)
-					lx, ly := c.mmToGalvoDAC((xs[k]-halfW)*scaleX, yPhys, false)
-					items = append(items, lmcItem{x: rx, y: ry}, lmcItem{mark: true, x: lx, y: ly})
-				}
-			}
-			dirFlip = !dirFlip
-		}
+	// 填充：vector_hatch.go 共用的 Even-Odd 掃描線（水平；CrossHatch 時再加垂直），弓字形往返
+	for _, h := range vectorHatchSegments(req) {
+		ax, ay := c.mmToGalvoDAC((h.x1-halfW)*scaleX, (halfH-h.y1)*scaleY, false)
+		bx, by := c.mmToGalvoDAC((h.x2-halfW)*scaleX, (halfH-h.y2)*scaleY, false)
+		items = append(items, lmcItem{x: ax, y: ay}, lmcItem{mark: true, x: bx, y: by})
 	}
 	if len(items) == 0 {
 		return nil, fmt.Errorf("產生的雕刻指令為空")

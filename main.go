@@ -305,6 +305,7 @@ if err != nil {
 log.Fatalf("初始化佇列失敗 (%s): %v", *dataDir, err)
 }
 registerQueueRoutes(mux, controller, store, webFS)
+registerCADRoutes(mux, controller) // POST /api/cad/parse（DXF / DWG）、POST /api/vector/mark
 
 addr := fmt.Sprintf("%s:%d", *host, *port)
 url := fmt.Sprintf("http://127.0.0.1:%d", *port)

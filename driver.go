@@ -53,7 +53,9 @@ type VectorMarkRequest struct {
 WidthMM     float64          `json:"width_mm"`
 HeightMM    float64          `json:"height_mm"`
 Polylines   []VectorPolyline `json:"polylines"`
-HatchStepMM float64          `json:"hatch_step_mm"` // 0 = 僅外輪廓，>0 = 加入水平平行線填充
+HatchStepMM float64          `json:"hatch_step_mm"` // 0 = 僅外輪廓，>0 = 閉合路徑內部 Even-Odd 填充（vector_hatch.go）
+CrossHatch  bool             `json:"cross_hatch"`   // true = 水平填充後再加一道垂直填充（X + Y 十字交叉）
+OutlineOnly bool             `json:"outline_only"`  // true = 忽略 HatchStepMM，只刻輪廓
 ScaleX      float64          `json:"scale_x"`
 ScaleY      float64          `json:"scale_y"`
 PowerPct    float64          `json:"power_pct"`
