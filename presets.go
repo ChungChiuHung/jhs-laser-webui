@@ -29,6 +29,7 @@ const presetKeepSizeMin = 5.0
 
 var materialPresets = []MaterialPreset{
 	{Key: "al_hard_anodized", Label: "鋁合金 - 硬質陽極", SizeMM: 20, PowerPct: 65, SpeedWord: 450, FreqKHz: 25, HatchStepMM: 0.08, CrossHatch: true},
+	{Key: "al_matte_anodized", Label: "鋁合金 - 霧面陽極", SizeMM: 20, PowerPct: 45, SpeedWord: 550, FreqKHz: 40, HatchStepMM: 0.08, CrossHatch: true},
 	{Key: "ss_mirror", Label: "不鏽鋼 - 亮面/鏡面", SizeMM: 20, PowerPct: 75, SpeedWord: 250, FreqKHz: 25, HatchStepMM: 0.04, CrossHatch: true},
 	{Key: "ss_matte", Label: "不鏽鋼 - 霧面/毛絲", SizeMM: 20, PowerPct: 55, SpeedWord: 380, FreqKHz: 45, HatchStepMM: 0.04, CrossHatch: true},
 }
@@ -37,7 +38,9 @@ var materialPresets = []MaterialPreset{
 var materialAliases = map[string]string{
 	"aluminum": "al_hard_anodized", "aluminium": "al_hard_anodized", "al": "al_hard_anodized",
 	"鋁": "al_hard_anodized", "铝": "al_hard_anodized", "鋁合金": "al_hard_anodized", "铝合金": "al_hard_anodized",
-	"hard_anodized": "al_hard_anodized", "anodized": "al_hard_anodized", "硬陽": "al_hard_anodized", "硬質陽極": "al_hard_anodized",
+	"hard_anodized": "al_hard_anodized", "anodized": "al_hard_anodized", "硬陽": "al_hard_anodized", "硬質陽極": "al_hard_anodized", "鋁合金硬質陽極": "al_hard_anodized", "鋁合金_硬質陽極": "al_hard_anodized",
+	"al_matte": "al_matte_anodized", "matte_anodized": "al_matte_anodized", "anodized_matte": "al_matte_anodized",
+	"霧面陽極": "al_matte_anodized", "鋁合金霧面陽極": "al_matte_anodized", "鋁合金_霧面陽極": "al_matte_anodized", "一般陽極": "al_matte_anodized", "噴砂陽極": "al_matte_anodized", "陽極霧面": "al_matte_anodized", "霧陽": "al_matte_anodized",
 	"stainless": "ss_matte", "stainless_matte": "ss_matte", "sus": "ss_matte", "ss": "ss_matte",
 	"不鏽鋼": "ss_matte", "不锈钢": "ss_matte", "不鏽鋼霧面": "ss_matte", "不鏽鋼毛絲": "ss_matte", "霧面": "ss_matte", "毛絲": "ss_matte", "hairline": "ss_matte",
 	"stainless_mirror": "ss_mirror", "不鏽鋼亮面": "ss_mirror", "不鏽鋼鏡面": "ss_mirror", "不锈钢镜面": "ss_mirror", "鏡面": "ss_mirror", "亮面": "ss_mirror", "mirror": "ss_mirror",
@@ -74,9 +77,10 @@ func presetByKey(key string) (MaterialPreset, bool) {
 }
 
 // materialDefaultParams 依 Odoo 的 material / surface 文字推定官方 30W 預設：
-// 不鏽鋼 + 鏡面 / 亮面 / 拋光 → ss_mirror；其他不鏽鋼 → ss_matte；鋁 → al_hard_anodized
+// 不鏽鋼 + 鏡面 / 亮面 / 拋光 → ss_mirror；其他不鏽鋼 → ss_matte；
+// 鋁 + 霧面 / 噴砂 / 一般陽極 → al_matte_anodized；其他鋁 → al_hard_anodized
 func materialDefaultParams(material, surface string) (MaterialPreset, bool) {
-	if p, ok := presetByKey(material); ok {
+	if p, ok := presetByKey(material); ok && strings.TrimSpace(surface) == "" {
 		return p, true
 	}
 	mat := strings.ToUpper(strings.TrimSpace(material))
@@ -91,14 +95,19 @@ func materialDefaultParams(material, surface string) (MaterialPreset, bool) {
 	}
 	isSS := has(mat, "SUS", "不鏽鋼", "不锈钢", "STAINLESS", "白鐵")
 	isAL := strings.HasPrefix(mat, "AL") || strings.HasPrefix(mat, "A5") || strings.HasPrefix(mat, "A6") || strings.HasPrefix(mat, "A7") ||
-		has(mat, "ALUM", "鋁", "铝")
+		has(mat, "ALUM", "鋁", "铝") || has(all, "陽極", "阳极", "ANODIZ")
 	switch {
 	case isSS && has(all, "鏡", "镜", "亮面", "MIRROR", "拋光", "抛光", "POLISH", "#8"):
 		return presetByKey("ss_mirror")
 	case isSS:
 		return presetByKey("ss_matte")
+	case isAL && !has(all, "硬質", "硬质", "硬陽", "HARD") && has(all, "霧", "雾", "噴砂", "喷砂", "一般陽極", "MATTE"):
+		return presetByKey("al_matte_anodized")
 	case isAL:
 		return presetByKey("al_hard_anodized")
+	}
+	if p, ok := presetByKey(material); ok {
+		return p, true
 	}
 	return MaterialPreset{}, false
 }

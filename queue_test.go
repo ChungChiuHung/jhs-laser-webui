@@ -324,8 +324,8 @@ func TestMaterialPresets30W(t *testing.T) {
 		"ss_mirror":        {SizeMM: 20, PowerPct: 75, SpeedWord: 250, FreqKHz: 25, HatchStepMM: 0.04, CrossHatch: true},
 		"ss_matte":         {SizeMM: 20, PowerPct: 55, SpeedWord: 380, FreqKHz: 45, HatchStepMM: 0.04, CrossHatch: true},
 	}
-	if len(materialPresets) != 3 {
-		t.Fatalf("want 3 presets, got %d", len(materialPresets))
+	if len(materialPresets) != 4 {
+		t.Fatalf("want 4 presets, got %d", len(materialPresets))
 	}
 	for k, w := range want {
 		p, ok := presetByKey(k)
@@ -376,7 +376,7 @@ func TestPresetsAPIAndBatchPreset(t *testing.T) {
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&pl)
 	resp.Body.Close()
-	if !pl.OK || len(pl.Presets) != 3 || pl.Presets[0].Key != "al_hard_anodized" || pl.Presets[2].FreqKHz != 45 || pl.Laser == "" {
+	if !pl.OK || len(pl.Presets) != 4 || pl.Presets[0].Key != "al_hard_anodized" || pl.Presets[3].FreqKHz != 45 || pl.Laser == "" {
 		t.Fatalf("/api/presets = %+v", pl)
 	}
 
