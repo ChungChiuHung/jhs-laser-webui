@@ -16,7 +16,8 @@ const minVectorHatchMM = 0.03
 //   - 先做 0°（水平，沿 Y 逐列）；
 //   - CrossHatch 時再做 90°（垂直，沿 X 逐行），得到 X + Y 十字交叉填充。
 //
-// HatchStepMM <= 0 或 OutlineOnly 時只刻輪廓（回傳 nil）。開放路徑不參與填充。
+// HatchStepMM <= 0 或 OutlineOnly 時只刻輪廓（回傳 nil）。開放路徑與 NoHatch 路徑不參與填充：
+// 例如銘板的外框設為 NoHatch，外框就不會讓 Even-Odd 反轉成「填滿背景、文字挖空」。輪廓仍由呼叫端照刻。
 // driver_usblmc.go 與 driver_windows.go 的 ExecuteVectorMark 共用這一份，兩者輸出的填充線完全一致。
 func vectorHatchSegments(req VectorMarkRequest) []hatchSegment {
 	step := req.HatchStepMM
@@ -29,7 +30,7 @@ func vectorHatchSegments(req VectorMarkRequest) []hatchSegment {
 	type edge struct{ x1, y1, x2, y2 float64 }
 	var edges []edge
 	for _, pl := range req.Polylines {
-		if !pl.Closed || len(pl.Points) < 3 {
+		if !pl.Closed || pl.NoHatch || len(pl.Points) < 3 {
 			continue
 		}
 		for i := range pl.Points {

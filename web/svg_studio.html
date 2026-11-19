@@ -16,6 +16,28 @@
       transition: all 0.15s;
     }
     .drop-area:hover, .drop-area.dragging { border-color: var(--morandi-blue); background: rgba(108, 142, 173, 0.08); }
+    /* 打標前向量編輯器 */
+    .vec-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .vec-toolbar .btn { padding: 6px 10px; font-size: 13px; }
+    .vec-toolbar .btn:disabled { opacity: .45; cursor: not-allowed; }
+    .vec-badge { font-family: var(--font-mono); font-weight: 700; font-size: 13px; padding: 6px 12px; border-radius: 999px; background: var(--morandi-blue-soft); }
+    .vec-fill-row { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; background: var(--bg-input); padding: 10px 14px; border-radius: var(--radius-md); font-size: 14px; }
+    .vec-fill-row label { display: flex; align-items: center; gap: 6px; }
+    .vec-fill-row input[type=number] { width: 90px; }
+    .vec-fill-row input[type=checkbox] { width: 18px; height: 18px; }
+    .vec-canvas { background: #F4F6F8; border-radius: var(--radius-md); padding: 10px; min-height: 240px; user-select: none; touch-action: none; }
+    .vec-canvas svg.vec-editor { width: 100%; height: auto; max-height: 460px; display: block; cursor: crosshair; }
+    .vec-editor .vp { vector-effect: non-scaling-stroke; stroke-width: 1.4; fill: transparent; cursor: pointer; }
+    .vec-editor .vp.fill { stroke: #2E9C8A; }
+    .vec-editor .vp.nohatch { stroke: #D08A2E; stroke-dasharray: 5 3; }
+    .vec-editor .vp.open { stroke: #6C8EAD; fill: none; pointer-events: stroke; }
+    .vec-editor .vp:hover { stroke-width: 3.2; }
+    .vec-editor .vp.sel { stroke: #C86D6D; stroke-width: 2.6; fill: rgba(200, 109, 109, 0.18); stroke-dasharray: none; }
+    .vec-editor .hatch { stroke: #C8506A; stroke-width: 0.6; vector-effect: non-scaling-stroke; opacity: .75; fill: none; pointer-events: none; }
+    .vec-editor .plate { fill: none; stroke: #B8C2CC; stroke-dasharray: 2 3; vector-effect: non-scaling-stroke; pointer-events: none; }
+    .vec-editor .marquee { fill: rgba(108, 142, 173, 0.12); stroke: #6C8EAD; stroke-dasharray: 4 3; vector-effect: non-scaling-stroke; pointer-events: none; }
+    .vec-legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--text-secondary); }
+    .vec-legend i { display: inline-block; width: 18px; height: 0; border-top: 2px solid; vertical-align: middle; margin-right: 4px; }
   </style>
 </head>
 <body>
@@ -66,7 +88,7 @@
     <!-- Step 2: 預覽與尺寸/閾值微調 -->
     <section class="focus-card" id="stepCard2">
       <div>
-        <h2 class="card-heading">第二步：確認向量輪廓與實體雕刻尺寸</h2>
+        <h2 class="card-heading">第二步：編輯向量路徑、確認填充與實體尺寸</h2>
         <p class="card-desc" id="fileTypeDesc">已載入向量路徑，可設定目標寬高或下載轉換後的 SVG 檔案。</p>
       </div>
 
@@ -112,10 +134,35 @@
         <button class="btn btn-ghost" onclick="resetCadScale()">↺ 恢復 CAD 1:1 原尺寸</button>
       </div>
 
-      <div class="preview-canvas-box">
-        <div id="vectorPreviewStage"></div>
-        <div id="vectorMeta" style="font-family:var(--font-mono); font-size:12px; font-weight:600;">-</div>
+      <!-- 打標前向量編輯器：點選 / Shift+點選 / 拖曳框選 → 刪除、切換填充 / 只刻輪廓；紅線 = 實際雷射填充線 -->
+      <div class="vec-toolbar">
+        <span class="vec-badge" id="selBadge">已選取 0 條路徑</span>
+        <button class="btn btn-ghost" id="btnDelete" onclick="deleteSelected()">🗑️ 刪除選取 (Delete)</button>
+        <button class="btn btn-ghost" id="btnAutoStrip" onclick="autoStripFrame()">🪄 智慧移除最外框與角孔</button>
+        <button class="btn btn-ghost" id="btnToggle" onclick="toggleNoHatch()">✏️ 切換：填充 / 只刻輪廓</button>
+        <button class="btn btn-ghost" id="btnUndo" onclick="undoEdit()">↩️ 復原</button>
+        <button class="btn btn-ghost" id="btnRedo" onclick="redoEdit()">↪️ 重做</button>
+        <button class="btn btn-ghost" id="btnReset" onclick="resetEditor()">🔄 重置原圖</button>
+        <button class="btn btn-ghost" id="btnCrop" onclick="cropToPaths()">📏 重新計算邊界（緊貼剩餘路徑）</button>
       </div>
+      <div class="vec-fill-row">
+        <label>填充線距 (mm，0=僅刻輪廓) <input type="number" id="vecHatch" value="0.08" min="0" max="1.0" step="0.01"></label>
+        <label><input type="checkbox" id="vecCross" checked> X+Y 十字交叉掃描</label>
+        <label><input type="checkbox" id="vecOutline"> 全部只刻輪廓（不填充）</label>
+        <label><input type="checkbox" id="hatchPreviewOn" checked> 👁️ 顯示實際雷射填充線預覽</label>
+      </div>
+      <div class="vec-canvas" id="vectorPreviewStage"></div>
+      <div class="vec-legend">
+        <span><i style="border-color:#2E9C8A"></i>填充路徑</span>
+        <span><i style="border-color:#D08A2E; border-top-style:dashed"></i>只刻輪廓</span>
+        <span><i style="border-color:#6C8EAD"></i>開放路徑（只刻線）</span>
+        <span><i style="border-color:#C86D6D"></i>已選取</span>
+        <span><i style="border-color:#C8506A"></i>實際雷射填充線</span>
+        <span><i style="border-color:#B8C2CC; border-top-style:dashed"></i>銘板 / 雕刻範圍</span>
+      </div>
+      <div id="vectorMeta" style="font-family:var(--font-mono); font-size:12px; font-weight:600;">-</div>
+      <div id="hatchStats" style="font-family:var(--font-mono); font-size:12px; font-weight:600;"></div>
+      <div id="editorMsg" style="font-size:13px; color:var(--text-secondary);">點選路徑選取；Shift+點選加選；在畫布上拖曳框選；Delete 刪除。刪除外框時保留原銘板座標（紅光對位不變），需要時再按「📏 重新計算邊界」。</div>
 
       <div class="action-bar">
         <button class="btn btn-ghost" onclick="goStep(1)">← 重新選檔</button>
@@ -148,10 +195,6 @@
       </div>
       <div class="control-grid">
         <div class="input-box">
-          <label>內部填充線距 (mm，0=僅刻輪廓)</label>
-          <input type="number" id="vecHatch" value="0.08" min="0" max="1.0" step="0.01">
-        </div>
-        <div class="input-box">
           <label>雷射功率 (%)</label>
           <input type="number" id="vecPower" value="35" min="1" max="100" style="color:#DFB890;">
         </div>
@@ -163,14 +206,11 @@
           <label>雷射頻率 (kHz，4~100，空白 = 20)</label>
           <input type="number" id="vecFreq" value="" min="4" max="100" step="1" placeholder="20">
         </div>
-        <div class="input-box">
-          <label>填充方式（閉合輪廓 Even-Odd）</label>
-          <label style="display:flex; align-items:center; gap:8px; font-size:14px; margin-top:6px;"><input type="checkbox" id="vecCross" checked style="width:20px; height:20px;"> X+Y 十字交叉掃描</label>
-        </div>
       </div>
 
+      <div id="fillSummary" style="font-family:var(--font-mono); font-size:13px; font-weight:600; background:var(--bg-input); padding:10px 14px; border-radius:var(--radius-md);">-</div>
       <div class="action-bar">
-        <button class="btn btn-ghost" onclick="goStep(2)">← 返回調整尺寸</button>
+        <button class="btn btn-ghost" onclick="goStep(2)">← 返回編輯路徑 / 填充</button>
         <button class="btn btn-terra btn-lg" id="vecMarkBtn" onclick="markVectorNow()">⚡ 執行向量實際雷射打標 (F2)</button>
       </div>
       <div id="vecMarkResult" style="font-size:14px; font-weight:600; min-height:20px;"></div>
@@ -197,6 +237,7 @@
       if (n === 3) {
         document.getElementById('finalDimText').textContent =
           '雕刻範圍: ' + document.getElementById('svgW').value + ' × ' + document.getElementById('svgH').value + ' mm';
+        updateFillSummary();
       }
     }
 
@@ -260,13 +301,13 @@
       aspect = w / h;
       polylines = j.polylines.map(pl => ({ closed: pl.closed, points: pl.points.map(p => [p[0] / w, p[1] / h]) }));
       currentSvgStr = j.svg;
-      vecEl('vectorPreviewStage').innerHTML = j.svg; // 後端以數字座標產生，不含使用者文字
       const skipped = Object.entries(j.skipped_entities || {}).map(([k, n]) => k + '×' + n).join('、');
       vecEl('fileTypeDesc').textContent = '已匯入 ' + j.format + ' 檔：' + (j.filename || file.name) + '（原單位 ' + j.units + '）';
       vecEl('vectorMeta').textContent = j.format + ' 原尺寸 ' + fmtMM(j.width_mm) + ' × ' + fmtMM(j.height_mm) + ' mm｜' +
         j.polyline_count + ' 條路徑（閉合 ' + j.closed_count + ' 條可填充）' + (skipped ? '｜未支援已略過：' + skipped : '');
       vecEl('cadTools').style.display = 'flex';
       resetCadScale();
+      editorLoad();
       goStep(2);
     }
 
@@ -420,6 +461,7 @@
         document.getElementById('svgH').value = Math.round((wVal / aspect) * 100) / 100;
       }
       document.getElementById('vectorMeta').textContent = '已解析 ' + polylines.length + ' 條閉合/開放向量路徑';
+      editorLoad();
     }
 
     function syncAspect(axis) {
@@ -427,17 +469,22 @@
       const hEl = document.getElementById('svgH');
       if (axis === 'w') hEl.value = Math.round((parseFloat(wEl.value) / aspect) * 100) / 100;
       else wEl.value = Math.round((parseFloat(hEl.value) * aspect) * 100) / 100;
-      if (rasterImg) traceRaster();
+      if (rasterImg) traceRaster(); // 點陣圖依新尺寸重新描邊 → 編輯器重新載入
+      else { renderEditor(); schedulePreview(); }
       updateCadScaleText();
     }
 
     function downloadCurrentSvg() {
-      if (!currentSvgStr) return;
-      const blob = new Blob([currentSvgStr], { type: 'image/svg+xml' });
+      if (!polylines.length) return;
+      const w = curW(), h = curH();
+      const d = polylines.map(pl => pathD(pl, w, h)).join(' ');
+      const svg = '<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="' + w + 'mm" height="' + h + 'mm" viewBox="0 0 ' + w + ' ' + h +
+        '"><path d="' + d + '" fill="none" stroke="#000" stroke-width="0.05" fill-rule="evenodd"/></svg>';
+      const blob = new Blob([svg], { type: 'image/svg+xml' });
       const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url; a.download = 'laser-vector-' + Date.now() + '.svg';
-      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      const link = document.createElement('a');
+      link.href = url; link.download = 'laser-vector-' + Date.now() + '.svg';
+      document.body.appendChild(link); link.click(); document.body.removeChild(link);
     }
 
     async function previewBoxF1() {
@@ -452,6 +499,287 @@
       await fetch('/api/preview/stop', { method: 'POST' });
     }
 
+    // ===================== 打標前向量編輯器 =====================
+    // polylines：{ closed, points（0..1 正規化於銘板範圍）, no_hatch }；畫面與後端都以「目標寬 × 高 mm」換算。
+    // 刪除路徑不改變正規化 → 剩餘圖形仍在原銘板座標（紅光對位不變）；「📏 重新計算邊界」才緊貼剩餘路徑。
+    let selected = new Set();
+    let editHistory = [], editFuture = [], editorOrig = null;
+    let hatchTimer = null, hatchSeq = 0;
+    const HISTORY_MAX = 30;
+    const clonePolys = pls => pls.map(pl => ({ closed: pl.closed, no_hatch: !!pl.no_hatch, points: pl.points.map(p => [p[0], p[1]]) }));
+    const curW = () => parseFloat(vecEl('svgW').value) || 25;
+    const curH = () => parseFloat(vecEl('svgH').value) || 25;
+    const n3 = v => (Math.round(v * 1000) / 1000).toString();
+
+    function pathD(pl, w, h) {
+      return pl.points.map((p, k) => (k ? 'L' : 'M') + n3(p[0] * w) + ' ' + n3(p[1] * h)).join(' ') + (pl.closed ? ' Z' : '');
+    }
+    function bboxMM(pl, w, h) {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const p of pl.points) {
+        const x = p[0] * w, y = p[1] * h;
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      }
+      return { x0, y0, x1, y1, w: x1 - x0, h: y1 - y0 };
+    }
+    function buildVectorRequest(w, h) {
+      return {
+        width_mm: w, height_mm: h,
+        polylines: polylines.map(pl => ({ closed: pl.closed, no_hatch: !!pl.no_hatch, points: pl.points.map(p => [p[0] * w, p[1] * h]) })),
+        hatch_step_mm: parseFloat(vecEl('vecHatch').value) || 0,
+        cross_hatch: vecEl('vecCross').checked,
+        outline_only: vecEl('vecOutline').checked,
+        scale_x: 1.0, scale_y: 1.0
+      };
+    }
+
+    function snapshot() {
+      return { polylines: clonePolys(polylines), w: vecEl('svgW').value, h: vecEl('svgH').value, aspect, cad: cadInfo ? Object.assign({}, cadInfo) : null };
+    }
+    function restoreSnapshot(snap) {
+      polylines = clonePolys(snap.polylines);
+      aspect = snap.aspect;
+      vecEl('svgW').value = snap.w; vecEl('svgH').value = snap.h;
+      cadInfo = snap.cad ? Object.assign({}, snap.cad) : null;
+      selected.clear();
+      updateCadScaleText();
+      renderEditor();
+      schedulePreview();
+    }
+    // 新檔案載入（SVG / 點陣圖描邊 / DXF / DWG）：清空歷史、記住原圖
+    function editorLoad() {
+      polylines.forEach(pl => { pl.no_hatch = !!pl.no_hatch; });
+      selected.clear();
+      editHistory = []; editFuture = [];
+      editorOrig = snapshot();
+      renderEditor();
+      schedulePreview();
+    }
+    function commitEdit(mutate, msg) {
+      editHistory.push(snapshot());
+      if (editHistory.length > HISTORY_MAX) editHistory.shift();
+      editFuture = [];
+      mutate();
+      selected.clear();
+      renderEditor();
+      schedulePreview();
+      if (msg) setEditorMsg(msg);
+    }
+    function undoEdit() {
+      if (!editHistory.length) return;
+      editFuture.push(snapshot());
+      restoreSnapshot(editHistory.pop());
+      setEditorMsg('↩️ 已復原');
+    }
+    function redoEdit() {
+      if (!editFuture.length) return;
+      editHistory.push(snapshot());
+      restoreSnapshot(editFuture.pop());
+      setEditorMsg('↪️ 已重做');
+    }
+    function resetEditor() {
+      if (!editorOrig) return;
+      editHistory.push(snapshot());
+      editFuture = [];
+      restoreSnapshot(editorOrig);
+      setEditorMsg('🔄 已重置為原圖（可 ↩️ 復原）');
+    }
+    function setEditorMsg(t, warn) {
+      const m = vecEl('editorMsg');
+      m.textContent = t;
+      m.style.color = warn ? 'var(--morandi-terra)' : 'var(--text-secondary)';
+    }
+
+    function deleteSelected() {
+      if (!selected.size) { setEditorMsg('請先點選或框選要刪除的路徑', true); return; }
+      const n = selected.size;
+      commitEdit(() => { polylines = polylines.filter((_, i) => !selected.has(i)); },
+        '🗑️ 已刪除 ' + n + ' 條路徑（保留原銘板座標，紅光對位不變；可 ↩️ 復原）');
+    }
+    function toggleNoHatch() {
+      const idx = [...selected].filter(i => polylines[i] && polylines[i].closed);
+      if (!idx.length) { setEditorMsg('請先選取閉合路徑（開放路徑本來就只刻線）', true); return; }
+      const allOutline = idx.every(i => polylines[i].no_hatch);
+      commitEdit(() => { idx.forEach(i => { polylines[i].no_hatch = !allOutline; }); },
+        '✏️ ' + idx.length + ' 條路徑改為「' + (allOutline ? '填充' : '只刻輪廓') + '」');
+    }
+    // 外框：閉合且外接框面積 > 85% 雕刻範圍；角孔：四個角落的小圓形閉合路徑
+    function autoStripFrame() {
+      const w = curW(), h = curH(), total = w * h, small = 0.15 * Math.min(w, h);
+      const frames = [], holes = [];
+      polylines.forEach((pl, i) => {
+        if (!pl.closed || pl.points.length < 3) return;
+        const b = bboxMM(pl, w, h);
+        if (b.w * b.h > 0.85 * total) { frames.push(i); return; }
+        if (pl.points.length < 8 || Math.max(b.w, b.h) > small || Math.min(b.w, b.h) < 0.8 * Math.max(b.w, b.h)) return;
+        const cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2;
+        const radii = pl.points.map(p => Math.hypot(p[0] * w - cx, p[1] * h - cy));
+        const mean = radii.reduce((a, r) => a + r, 0) / radii.length;
+        if (mean <= 0 || radii.some(r => Math.abs(r - mean) > 0.15 * mean)) return;
+        if ((cx < 0.22 * w || cx > 0.78 * w) && (cy < 0.22 * h || cy > 0.78 * h)) holes.push(i);
+      });
+      if (!frames.length && !holes.length) { setEditorMsg('沒有偵測到外框（面積 > 85% 的閉合路徑）或四角圓孔', true); return; }
+      const drop = new Set(frames.concat(holes));
+      commitEdit(() => { polylines = polylines.filter((_, i) => !drop.has(i)); },
+        '🪄 已移除外框 ' + frames.length + ' 條、角孔 ' + holes.length + ' 個（保留原銘板座標；可 ↩️ 復原）');
+    }
+    // 緊貼剩餘路徑：重新正規化，寬高依目前比例縮成剩餘範圍（實體大小不變，只是原點改變）
+    function cropToPaths() {
+      if (!polylines.length) return;
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      polylines.forEach(pl => pl.points.forEach(p => {
+        if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0]; if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1];
+      }));
+      const sx = x1 - x0, sy = y1 - y0;
+      if (sx < 1e-9 || sy < 1e-9) { setEditorMsg('剩餘路徑沒有面積，無法重新計算邊界', true); return; }
+      if (x0 < 1e-6 && y0 < 1e-6 && x1 > 1 - 1e-6 && y1 > 1 - 1e-6) { setEditorMsg('已經緊貼剩餘路徑，不需重新計算'); return; }
+      const w = curW() * sx, h = curH() * sy;
+      commitEdit(() => {
+        polylines.forEach(pl => { pl.points = pl.points.map(p => [(p[0] - x0) / sx, (p[1] - y0) / sy]); });
+        aspect = w / h;
+        vecEl('svgW').value = fmtMM(w); vecEl('svgH').value = fmtMM(h);
+        if (cadInfo) { cadInfo.w *= sx; cadInfo.h *= sy; }
+        updateCadScaleText();
+      }, '📏 已緊貼剩餘路徑：' + fmtMM(w) + ' × ' + fmtMM(h) + ' mm（紅光外框與雕刻原點改為新範圍；可 ↩️ 復原）');
+    }
+
+    function updateEditorButtons() {
+      vecEl('selBadge').textContent = '已選取 ' + selected.size + ' 條路徑';
+      vecEl('btnDelete').disabled = !selected.size;
+      vecEl('btnToggle').disabled = !selected.size;
+      vecEl('btnUndo').disabled = !editHistory.length;
+      vecEl('btnRedo').disabled = !editFuture.length;
+      vecEl('btnReset').disabled = !editorOrig;
+      vecEl('btnAutoStrip').disabled = !polylines.length;
+      vecEl('btnCrop').disabled = !polylines.length;
+    }
+    function refreshSelection() {
+      vecEl('vectorPreviewStage').querySelectorAll('path.vp').forEach(el => el.classList.toggle('sel', selected.has(+el.dataset.index)));
+      updateEditorButtons();
+    }
+
+    function renderEditor() {
+      const stage = vecEl('vectorPreviewStage');
+      const w = curW(), h = curH(), pad = Math.max(w, h) * 0.03;
+      // 面積大的先畫：小的文字 / 孔在上層，點得到
+      const order = polylines.map((pl, i) => { const b = bboxMM(pl, w, h); return [i, b.w * b.h]; }).sort((a, b) => b[1] - a[1]);
+      let paths = '';
+      for (const [i] of order) {
+        const pl = polylines[i];
+        if (pl.points.length < 2) continue;
+        const cls = 'vp ' + (!pl.closed ? 'open' : (pl.no_hatch ? 'nohatch' : 'fill')) + (selected.has(i) ? ' sel' : '');
+        paths += '<path class="' + cls + '" data-index="' + i + '" d="' + pathD(pl, w, h) + '"/>';
+      }
+      stage.innerHTML = '<svg class="vec-editor" xmlns="http://www.w3.org/2000/svg" viewBox="' + n3(-pad) + ' ' + n3(-pad) + ' ' + n3(w + 2 * pad) + ' ' + n3(h + 2 * pad) +
+        '" preserveAspectRatio="xMidYMid meet"><rect class="plate" x="0" y="0" width="' + n3(w) + '" height="' + n3(h) + '"/><g id="pathLayer">' + paths +
+        '</g><g id="hatchLayer"></g><rect class="marquee" id="marquee" style="display:none"/></svg>';
+      bindEditorEvents(stage.querySelector('svg'));
+      const closed = polylines.filter(pl => pl.closed).length, outline = polylines.filter(pl => pl.closed && pl.no_hatch).length;
+      vecEl('hatchStats').textContent = polylines.length ? '目前 ' + polylines.length + ' 條路徑：填充 ' + (closed - outline) + '、只刻輪廓 ' + outline + '、開放 ' + (polylines.length - closed) : '';
+      updateEditorButtons();
+    }
+
+    function svgPoint(svg, evt) {
+      const pt = svg.createSVGPoint();
+      pt.x = evt.clientX; pt.y = evt.clientY;
+      return pt.matrixTransform(svg.getScreenCTM().inverse());
+    }
+    function bindEditorEvents(svg) {
+      let down = null;
+      svg.addEventListener('pointerdown', e => {
+        if (e.button !== 0) return;
+        const t = e.target.closest ? e.target.closest('path.vp') : null;
+        down = { x: e.clientX, y: e.clientY, p: svgPoint(svg, e), idx: t ? +t.dataset.index : null, shift: e.shiftKey, drag: false };
+        svg.setPointerCapture(e.pointerId);
+      });
+      svg.addEventListener('pointermove', e => {
+        if (!down) return;
+        if (!down.drag && Math.hypot(e.clientX - down.x, e.clientY - down.y) < 5) return;
+        down.drag = true;
+        const p = svgPoint(svg, e), m = svg.getElementById('marquee');
+        m.setAttribute('x', Math.min(p.x, down.p.x)); m.setAttribute('y', Math.min(p.y, down.p.y));
+        m.setAttribute('width', Math.abs(p.x - down.p.x)); m.setAttribute('height', Math.abs(p.y - down.p.y));
+        m.style.display = '';
+      });
+      svg.addEventListener('pointerup', e => {
+        if (!down) return;
+        const d = down; down = null;
+        if (d.drag) {
+          svg.getElementById('marquee').style.display = 'none';
+          const p = svgPoint(svg, e), w = curW(), h = curH();
+          const mx0 = Math.min(p.x, d.p.x), mx1 = Math.max(p.x, d.p.x), my0 = Math.min(p.y, d.p.y), my1 = Math.max(p.y, d.p.y);
+          if (!d.shift) selected.clear();
+          polylines.forEach((pl, i) => {
+            const b = bboxMM(pl, w, h);
+            if (b.x0 >= mx0 && b.x1 <= mx1 && b.y0 >= my0 && b.y1 <= my1) selected.add(i); // 框選：完全在框內
+          });
+        } else if (d.idx !== null) {
+          if (d.shift) { selected.has(d.idx) ? selected.delete(d.idx) : selected.add(d.idx); }
+          else if (selected.size === 1 && selected.has(d.idx)) selected.clear();
+          else { selected.clear(); selected.add(d.idx); }
+        } else if (!d.shift) {
+          selected.clear();
+        }
+        refreshSelection();
+      });
+    }
+
+    // 即時填充線預覽：與實際打標相同的請求 → /api/vector/preview-hatch（只計算，不碰雷射）
+    function schedulePreview() {
+      clearTimeout(hatchTimer);
+      hatchSeq++;
+      const layer = document.getElementById('hatchLayer');
+      if (layer) layer.innerHTML = '';
+      const st = vecEl('hatchStats');
+      st.textContent = st.textContent.split('｜')[0]; // 舊的填充統計作廢
+      if (!polylines.length || !vecEl('hatchPreviewOn').checked) return;
+      hatchTimer = setTimeout(fetchHatchPreview, 250);
+    }
+    async function fetchHatchPreview() {
+      const seq = ++hatchSeq, w = curW(), h = curH();
+      const stats = vecEl('hatchStats'), base = stats.textContent.split('｜')[0];
+      stats.textContent = base + '｜⏳ 計算填充線…';
+      let j;
+      try {
+        const r = await fetch('/api/vector/preview-hatch', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(buildVectorRequest(w, h))
+        });
+        j = await r.json().catch(() => ({ ok: false, error: 'HTTP ' + r.status }));
+      } catch (e) {
+        j = { ok: false, error: '無法連線至雷射服務：' + e };
+      }
+      if (seq !== hatchSeq) return; // 已有更新的編輯 / 參數，丟棄舊結果
+      if (!j.ok) { stats.textContent = base + '｜⚠ 填充預覽：' + (j.error || '失敗'); return; }
+      const layer = document.getElementById('hatchLayer');
+      if (layer && j.hatch_lines.length) {
+        layer.innerHTML = '<path class="hatch" d="' + j.hatch_lines.map(l => 'M' + l[0] + ' ' + l[1] + 'L' + l[2] + ' ' + l[3]).join('') + '"/>';
+      }
+      let t = base + '｜填充線 ' + j.hatch_line_count + ' 條' + (j.display_stride > 1 ? '（畫面每 ' + j.display_stride + ' 條顯示 1 條）' : '') +
+        (j.cross_hatch ? '・X+Y' : '') + '｜填充總長 ' + j.hatch_length_mm + ' mm｜預估指令 ' + j.estimated_cmds;
+      if (!j.hatch_line_count && !vecEl('vecOutline').checked && (parseFloat(vecEl('vecHatch').value) || 0) > 0) t += '｜⚠ 沒有任何填充（沒有可填充的閉合路徑）';
+      stats.textContent = t;
+    }
+    function updateFillSummary() {
+      const hatch = parseFloat(vecEl('vecHatch').value) || 0, outlineAll = vecEl('vecOutline').checked;
+      const outline = polylines.filter(pl => pl.closed && pl.no_hatch).length;
+      vecEl('fillSummary').textContent = '路徑 ' + polylines.length + ' 條｜' + (outlineAll || hatch <= 0 ? '全部只刻輪廓（不填充）' :
+        '填充線距 ' + hatch + ' mm' + (vecEl('vecCross').checked ? '・X+Y 十字交叉' : '・僅水平') + (outline ? '｜只刻輪廓路徑 ' + outline + ' 條' : '')) + '（於第二步調整）';
+    }
+    ['vecHatch', 'vecCross', 'vecOutline', 'hatchPreviewOn'].forEach(id => {
+      vecEl(id).addEventListener('input', schedulePreview);
+      vecEl(id).addEventListener('change', schedulePreview);
+    });
+    document.addEventListener('keydown', e => {
+      if (!vecEl('stepCard2').classList.contains('active')) return;
+      const tag = (e.target.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'select' || tag === 'textarea') return;
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selected.size) { e.preventDefault(); deleteSelected(); }
+      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) { e.preventDefault(); undoEdit(); }
+      else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) { e.preventDefault(); redoEdit(); }
+      else if (e.key === 'Escape' && selected.size) { selected.clear(); refreshSelection(); }
+    });
+    updateEditorButtons();
+
     async function markVectorNow() {
       if (!polylines.length) return;
       const w = parseFloat(vecEl('svgW').value) || 25;
@@ -464,16 +792,11 @@
       try {
         const r = await fetch('/api/vector/mark', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            width_mm: w, height_mm: h,
-            polylines: polylines.map(pl => ({ closed: pl.closed, points: pl.points.map(p => [p[0] * w, p[1] * h]) })),
-            hatch_step_mm: parseFloat(vecEl('vecHatch').value) || 0,
-            cross_hatch: vecEl('vecCross').checked,
-            scale_x: 1.0, scale_y: 1.0,
+          body: JSON.stringify(Object.assign(buildVectorRequest(w, h), {
             power_pct: parseFloat(vecEl('vecPower').value) || 35,
             speed_word: parseInt(vecEl('vecSpeed').value, 10) || 450,
             freq_khz: parseFloat(vecEl('vecFreq').value) || 0
-          })
+          }))
         });
         const j = await r.json().catch(() => ({ ok: false, error: 'HTTP ' + r.status }));
         out.style.color = j.ok ? 'var(--morandi-sage)' : 'var(--morandi-terra)';
@@ -498,6 +821,7 @@
         vecEl('vecHatch').value = p.hatch_step_mm; vecEl('vecCross').checked = p.cross_hatch !== false;
       }
       markVecPreset(p ? key : '');
+      schedulePreview();
     }
     function markVecPreset(key) {
       vecEl('vecPresetSelect').value = key;
