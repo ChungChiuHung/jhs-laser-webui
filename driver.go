@@ -1,5 +1,11 @@
 package main
 
+import (
+"fmt"
+"math"
+"os"
+)
+
 type BoardStatus struct {
 Platform         string `json:"platform"`
 Connected        bool   `json:"connected"`
@@ -23,6 +29,7 @@ HeadUnlocked     bool   `json:"head_unlocked"`
 ButtonPressed    bool   `json:"button_pressed"`
 PreviewActive    bool   `json:"preview_active"`
 PreviewRemainSec int    `json:"preview_remain_sec"`
+PreviewFrame     string `json:"preview_frame,omitempty"` // 進行中的紅光外框：「寬 × 高 mm @ 中心 (X, Y)」
 CfgLoaded        bool    `json:"cfg_loaded"`
 CalibScaleX      float64 `json:"calib_scale_x,omitempty"`
 CalibScaleY      float64 `json:"calib_scale_y,omitempty"`
@@ -30,6 +37,8 @@ DacPerMMX        float64 `json:"dac_per_mm_x,omitempty"`
 DacPerMMY        float64 `json:"dac_per_mm_y,omitempty"`
 RedDacPerMMX     float64 `json:"red_dac_per_mm_x,omitempty"`
 RedDacPerMMY     float64 `json:"red_dac_per_mm_y,omitempty"`
+MirrorX          bool    `json:"mirror_x"` // 實際生效的 X 反向 (GALVONEGATE0 XOR LASER_MIRROR_X)
+MirrorY          bool    `json:"mirror_y"` // 實際生效的 Y 反向 (GALVONEGATE1 XOR LASER_MIRROR_Y)
 ErrorMsg         string `json:"error_msg,omitempty"`
 }
 
@@ -47,6 +56,7 @@ FreqKHz   float64 `json:"freq_khz"` // > 0 時優先 (4..100 kHz → opSetPwmHal
 type VectorPolyline struct {
 Points [][2]float64 `json:"points"` // 實體毫米座標 (已正規化至 0 ~ WidthMM, 0 ~ HeightMM)
 Closed bool         `json:"closed"`
+NoHatch bool        `json:"no_hatch,omitempty"` // true = 只刻輪廓：不參與 Even-Odd 填充（外框、細小文字），輪廓照刻
 }
 
 type VectorMarkRequest struct {
@@ -63,13 +73,86 @@ SpeedWord   uint16           `json:"speed_word"`
 FreqKHz     float64          `json:"freq_khz"` // 0 = 20 kHz
 }
 
+// PreviewRequest F1 紅光預覽 (/api/redlight、/api/preview/start)。
+// Shape / SizeMM / StepDelayMs / TimeoutSec 沿用舊 JSON 鍵 ("Shape"、"SizeMM"…，大小寫不拘)；
+// 新增 width_mm / height_mm / offset_x_mm / offset_y_mm：雕刻圖元外接框 (mm) 與其中心相對場中心的偏移
+// (X 右正、Y 上正，與 ExecuteVectorMark 的 (x − halfW, halfH − y) 同一座標系)。
+type PreviewRequest struct {
+Shape       string
+SizeMM      float64
+StepDelayMs int
+TimeoutSec  int
+WidthMM     float64 `json:"width_mm"`
+HeightMM    float64 `json:"height_mm"`
+OffsetXMM   float64 `json:"offset_x_mm"`
+OffsetYMM   float64 `json:"offset_y_mm"`
+}
+
+const (
+previewMinMM     = 1.0
+previewMaxMM     = 95.0 // 安全場範圍 (110 mm 場扣除紅光比例 / 偏移餘量)
+previewDefaultMM = 15.0
+)
+
+// squarePreview 舊呼叫方式 (置中正方形) 的 PreviewRequest
+func squarePreview(sizeMM float64, timeoutSec int) PreviewRequest {
+return PreviewRequest{Shape: "square", SizeMM: sizeMM, TimeoutSec: timeoutSec}
+}
+
+// normalized 向下相容：WidthMM 或 HeightMM <= 0 → 兩者 = SizeMM (SizeMM <= 0 → 15)；
+// 寬高夾限 1..95 mm；偏移夾限使整個外框留在 ±47.5 mm 安全範圍內；SizeMM = max(寬, 高)。
+func (p PreviewRequest) normalized() PreviewRequest {
+if p.Shape == "" {
+p.Shape = "square"
+}
+if !(p.SizeMM > 0) {
+p.SizeMM = previewDefaultMM
+}
+if !(p.WidthMM > 0) || !(p.HeightMM > 0) {
+p.WidthMM, p.HeightMM = p.SizeMM, p.SizeMM
+}
+clampF := func(v, lo, hi float64) float64 { return math.Max(lo, math.Min(hi, v)) }
+p.WidthMM = clampF(p.WidthMM, previewMinMM, previewMaxMM)
+p.HeightMM = clampF(p.HeightMM, previewMinMM, previewMaxMM)
+if math.IsNaN(p.OffsetXMM) || math.IsInf(p.OffsetXMM, 0) {
+p.OffsetXMM = 0
+}
+if math.IsNaN(p.OffsetYMM) || math.IsInf(p.OffsetYMM, 0) {
+p.OffsetYMM = 0
+}
+lim := previewMaxMM / 2.0
+p.OffsetXMM = clampF(p.OffsetXMM, -(lim - p.WidthMM/2.0), lim-p.WidthMM/2.0)
+p.OffsetYMM = clampF(p.OffsetYMM, -(lim - p.HeightMM/2.0), lim-p.HeightMM/2.0)
+p.SizeMM = math.Max(p.WidthMM, p.HeightMM)
+return p
+}
+
+// previewFrameText /api/status 顯示用；未預覽 → ""
+func previewFrameText(active bool, p PreviewRequest) string {
+if !active || !(p.WidthMM > 0) {
+return ""
+}
+return fmt.Sprintf("%s %.1f × %.1f mm @ 中心 (%+.1f, %+.1f) mm", p.Shape, p.WidthMM, p.HeightMM, p.OffsetXMM, p.OffsetYMM)
+}
+
+// 振鏡軸向極性覆寫 (compose environment)：LASER_MIRROR_X=1 左右翻轉、LASER_MIRROR_Y=1 上下翻轉；
+// 與 markcfg7 GALVONEGATE0 / GALVONEGATE1 以 XOR 疊加，紅光預覽與所有雕刻共用同一個 mmToGalvoDAC。
+const (
+envMirrorX = "LASER_MIRROR_X"
+envMirrorY = "LASER_MIRROR_Y"
+)
+
+func envMirror() (bool, bool) {
+return os.Getenv(envMirrorX) == "1", os.Getenv(envMirrorY) == "1"
+}
+
 type LaserController interface {
 GetStatus() BoardStatus
 WriteOutputPort(mask uint16, val uint16) error
 GotoXY(x uint16, y uint16) error
 RedLightPreview(sizeMM float64, speedParam int) error
 StartContinuousPreview(sizeMM float64, speedParam int, timeoutSec int) error
-StartShapePreview(shape string, sizeMM float64, speedParam int, timeoutSec int) error
+StartShapePreview(req PreviewRequest) error
 StopPreview() error
 ExecuteLaserMark(req MarkRequest) error
 ExecuteQRCodeMark(req QRVectorRequest) (QRVectorResponse, error)

@@ -761,7 +761,7 @@ func registerQueueRoutes(mux *http.ServeMux, ctl LaserController, store *QueueSt
 			if qr.OK && qr.OverallMM > 0 {
 				frame = qr.OverallMM
 			}
-			if err := a.ctl.StartShapePreview("square", frame, 0, previewTimeoutSec); err != nil {
+			if err := a.ctl.StartShapePreview(squarePreview(frame, previewTimeoutSec)); err != nil {
 				writeErr(w, 500, err)
 				return
 			}

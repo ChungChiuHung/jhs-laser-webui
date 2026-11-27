@@ -38,12 +38,8 @@ Mask uint16
 Val  uint16
 }
 
-type redReq struct {
-Shape       string
-SizeMM      float64
-StepDelayMs int
-TimeoutSec  int
-}
+// redReq = PreviewRequest (Shape / SizeMM / StepDelayMs / TimeoutSec + width_mm / height_mm / offset_x_mm / offset_y_mm)
+type redReq = PreviewRequest
 
 func parseQRReqFromHTTP(r *http.Request) QRVectorRequest {
 req := QRVectorRequest{HatchStepMM: -1} // -1 = 未指定 → qrDefaultHatchMM；明確 0 = 僅外框
@@ -179,7 +175,8 @@ _ = json.NewDecoder(r.Body).Decode(&req)
 if req.Shape == "" {
 req.Shape = "square"
 }
-err := controller.StartShapePreview(req.Shape, req.SizeMM, req.StepDelayMs, 3)
+req.TimeoutSec = 3
+err := controller.StartShapePreview(req)
 w.Header().Set("Content-Type", "application/json")
 if err != nil {
 json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
@@ -201,7 +198,7 @@ req.Shape = "square"
 if req.TimeoutSec <= 0 {
 req.TimeoutSec = 30
 }
-err := controller.StartShapePreview(req.Shape, req.SizeMM, req.StepDelayMs, req.TimeoutSec)
+err := controller.StartShapePreview(req)
 w.Header().Set("Content-Type", "application/json")
 if err != nil {
 json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})

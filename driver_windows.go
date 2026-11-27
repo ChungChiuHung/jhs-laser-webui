@@ -44,6 +44,8 @@ RedOffsetX    float64
 RedOffsetY    float64
 RedScaleX     float64
 RedScaleY     float64
+MirrorX       bool // LASER_MIRROR_X (XOR GALVONEGATE0)
+MirrorY       bool // LASER_MIRROR_Y (XOR GALVONEGATE1)
 }
 
 type WindowsJczDriver struct {
@@ -127,6 +129,7 @@ procCmd:         dll.NewProc("?MIO_Cmd@@YA?AUtagResult@@EGGGGGG@Z"),
 procChipID:      dll.NewProc("?MIO_GetChipIDState@@YAHEAAG@Z"),
 procClose:       dll.NewProc("?MIO_Close@@YAXXZ"),
 }
+d.calib.MirrorX, d.calib.MirrorY = envMirror()
 d.lastX.Store(32768)
 d.lastY.Store(32768)
 return d
@@ -164,10 +167,10 @@ ny = ny * (1.0 + (d.calib.Distor1-1.0)*r2)
 scaleX := d.calib.Aspect0 / 100.0
 scaleY := d.calib.Aspect1 / 100.0
 
-if int(math.Round(d.calib.Negate0)) == 1 {
+if (int(math.Round(d.calib.Negate0)) == 1) != d.calib.MirrorX {
 nx = -nx
 }
-if int(math.Round(d.calib.Negate1)) == 1 {
+if (int(math.Round(d.calib.Negate1)) == 1) != d.calib.MirrorY {
 ny = -ny
 }
 
@@ -477,7 +480,7 @@ return nil
 }
 
 func (d *WindowsJczDriver) RedLightPreview(sizeMM float64, speedParam int) error {
-return d.StartShapePreview("square", sizeMM, speedParam, 3)
+return d.StartShapePreview(PreviewRequest{Shape: "square", SizeMM: sizeMM, StepDelayMs: speedParam, TimeoutSec: 3})
 }
 
 func (d *WindowsJczDriver) StopPreview() error {
@@ -486,28 +489,24 @@ return nil
 }
 
 func (d *WindowsJczDriver) StartContinuousPreview(sizeMM float64, speedParam int, timeoutSec int) error {
-return d.StartShapePreview("square", sizeMM, speedParam, timeoutSec)
+return d.StartShapePreview(PreviewRequest{Shape: "square", SizeMM: sizeMM, StepDelayMs: speedParam, TimeoutSec: timeoutSec})
 }
 
-func (d *WindowsJczDriver) StartShapePreview(shape string, sizeMM float64, speedParam int, timeoutSec int) error {
-if d.previewing.Load() {
+// StartShapePreview 外框 = WidthMM × HeightMM、中心 (OffsetXMM, OffsetYMM)；寬高 <= 0 → SizeMM 正方形 (PreviewRequest.normalized)
+func (d *WindowsJczDriver) StartShapePreview(req PreviewRequest) error {
+timeoutSec := req.TimeoutSec
 if timeoutSec <= 0 || timeoutSec > 120 {
 timeoutSec = 30
 }
+if d.previewing.Load() {
 d.previewEndUnix.Store(time.Now().Add(time.Duration(timeoutSec) * time.Second).Unix())
 return nil
 }
 
-if sizeMM < 2 {
-sizeMM = 15
-}
-if sizeMM > 90 {
-sizeMM = 90
-}
-if timeoutSec <= 0 || timeoutSec > 120 {
-timeoutSec = 30
-}
-jumpSpeedWord := uint16(speedParam)
+p := req.normalized()
+shape := p.Shape
+hx, hy, ox, oy := p.WidthMM/2.0, p.HeightMM/2.0, p.OffsetXMM, p.OffsetYMM
+jumpSpeedWord := uint16(req.StepDelayMs)
 if jumpSpeedWord < 200 || jumpSpeedWord > 10000 {
 jumpSpeedWord = 0x082a
 }
@@ -538,31 +537,31 @@ defer d.procClose.Call()
 
 var res tagResult
 cardID := uintptr(0)
-halfMM := sizeMM / 2.0
+at := func(x, y float64) (uint16, uint16) { return d.mmToGalvoDAC(ox+x, oy+y, true) }
 
 var pts [][2]uint16
 switch shape {
 case "circle":
-// 64 段圓形外輪廓點位，經 markcfg7 光學校正比例換算
+// 64 段圓 / 橢圓外輪廓點位，經 markcfg7 光學校正比例換算
 segs := 64
 for i := 0; i < segs; i++ {
 ang := (float64(i) / float64(segs)) * 2.0 * math.Pi
-px, py := d.mmToGalvoDAC(halfMM*math.Cos(ang), halfMM*math.Sin(ang), true)
+px, py := at(hx*math.Cos(ang), hy*math.Sin(ang))
 pts = append(pts, [2]uint16{px, py})
 }
 case "cross":
-// 中心十字準星往返軌跡
-lx, ly := d.mmToGalvoDAC(-halfMM, 0, true)
-rx, ry := d.mmToGalvoDAC(halfMM, 0, true)
-cx, cy := d.mmToGalvoDAC(0, 0, true)
-tx, ty := d.mmToGalvoDAC(0, halfMM, true)
-bx, by := d.mmToGalvoDAC(0, -halfMM, true)
+// 十字準星往返軌跡
+lx, ly := at(-hx, 0)
+rx, ry := at(hx, 0)
+cx, cy := at(0, 0)
+tx, ty := at(0, hy)
+bx, by := at(0, -hy)
 pts = [][2]uint16{{lx, ly}, {rx, ry}, {cx, cy}, {tx, ty}, {bx, by}, {cx, cy}}
-default: // "square"
-x0, y0 := d.mmToGalvoDAC(-halfMM, halfMM, true)
-x1, y1 := d.mmToGalvoDAC(halfMM, halfMM, true)
-x2, y2 := d.mmToGalvoDAC(halfMM, -halfMM, true)
-x3, y3 := d.mmToGalvoDAC(-halfMM, -halfMM, true)
+default: // "square" / 矩形
+x0, y0 := at(-hx, hy)
+x1, y1 := at(hx, hy)
+x2, y2 := at(hx, -hy)
+x3, y3 := at(-hx, -hy)
 pts = [][2]uint16{{x0, y0}, {x1, y1}, {x2, y2}, {x3, y3}}
 }
 

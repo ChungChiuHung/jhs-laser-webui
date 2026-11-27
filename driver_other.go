@@ -19,6 +19,7 @@ galvoY     uint16
 inPort     uint16
 outPort    uint16
 previewEnd int64
+lastPreview PreviewRequest // 最後一次紅光外框 (normalized)，/api/status preview_frame
 }
 
 // NewLaserController 選擇驅動 (環境變數 LASER_DRIVER)：
@@ -81,6 +82,7 @@ HeadUnlocked:     true,
 ButtonPressed:    false,
 PreviewActive:    active,
 PreviewRemainSec: rem,
+PreviewFrame:     previewFrameText(active, d.lastPreview),
 }
 }
 
@@ -100,19 +102,21 @@ return nil
 }
 
 func (d *SimulatedJczDriver) RedLightPreview(sizeMM float64, speedParam int) error {
-return d.StartShapePreview("square", sizeMM, speedParam, 3)
+return d.StartShapePreview(squarePreview(sizeMM, 3))
 }
 
 func (d *SimulatedJczDriver) StartContinuousPreview(sizeMM float64, speedParam int, timeoutSec int) error {
-return d.StartShapePreview("square", sizeMM, speedParam, timeoutSec)
+return d.StartShapePreview(squarePreview(sizeMM, timeoutSec))
 }
 
-func (d *SimulatedJczDriver) StartShapePreview(shape string, sizeMM float64, speedParam int, timeoutSec int) error {
+func (d *SimulatedJczDriver) StartShapePreview(req PreviewRequest) error {
 d.mu.Lock()
 defer d.mu.Unlock()
+timeoutSec := req.TimeoutSec
 if timeoutSec <= 0 {
 timeoutSec = 30
 }
+d.lastPreview = req.normalized()
 d.previewEnd = time.Now().Add(time.Duration(timeoutSec) * time.Second).Unix()
 return nil
 }

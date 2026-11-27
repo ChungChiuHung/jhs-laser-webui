@@ -121,6 +121,9 @@ type GalvoCalib struct {
 	RedOffsetY   float64
 	RedScaleX    float64
 	RedScaleY    float64
+	// MirrorX / MirrorY：LASER_MIRROR_X / LASER_MIRROR_Y 實機極性覆寫 (不來自 markcfg7，GetStatus 重讀 markcfg7 時保留)
+	MirrorX bool
+	MirrorY bool
 }
 
 func defaultGalvoCalib() GalvoCalib {
@@ -170,6 +173,14 @@ func (c GalvoCalib) DACPerMM(isRedLight bool) (float64, float64) {
 	return x, y
 }
 
+// axisNegate 實際生效的軸向反轉：markcfg7 GALVONEGATE0/1 XOR LASER_MIRROR_X/Y。
+// 舊版只看 GALVONEGATE (= 0/0) → DAC +X = 圖面右、DAC +Y = 圖面上，與 EzCad 擷取封包的「邏輯」DAC 相同；
+// 但 EzCad 的 DAC 之後還經過控制卡上的 65×65 校正表 (Linux 直接指令模式不上傳)，實機極性從未用非對稱圖形驗證過
+// (先前實機檢查只有置中方框 / 圓 / 十字，鏡像後外觀不變) → 由 LASER_MIRROR_X / LASER_MIRROR_Y 在現場修正。
+func (c GalvoCalib) axisNegate() (bool, bool) {
+	return (int(math.Round(c.Negate0)) == 1) != c.MirrorX, (int(math.Round(c.Negate1)) == 1) != c.MirrorY
+}
+
 // mmToGalvoDAC mm → 振鏡 DAC：Mode B 對稱比例 (X / Y 共用 effectiveScale) + 反向 + 紅光比例 / 偏移。
 // 實機驗證 60 × 60 mm 紅光方框為 1:1、轉角銳利 (基礎 521.457 DAC/mm、紅光 531.886 DAC/mm)。
 // GALVODISTOR / GALVOHORVER / GALVOTRAPEDISTOR 只解析顯示、不在主機端套用。
@@ -183,10 +194,11 @@ func (c GalvoCalib) mmToGalvoDAC(xMM, yMM float64, isRedLight bool) (uint16, uin
 
 	scaleX := c.effectiveScale()
 	scaleY := scaleX
-	if int(math.Round(c.Negate0)) == 1 {
+	negX, negY := c.axisNegate()
+	if negX {
 		nx = -nx
 	}
-	if int(math.Round(c.Negate1)) == 1 {
+	if negY {
 		ny = -ny
 	}
 	dacX := math.Max(0, math.Min(65535, 32768.0+nx*32767.0*scaleX))
@@ -248,6 +260,7 @@ func fillCalibStatus(c GalvoCalib, status *BoardStatus) {
 	status.CalibScaleY = c.effectiveScale()
 	status.DacPerMMX, status.DacPerMMY = c.DACPerMM(false)
 	status.RedDacPerMMX, status.RedDacPerMMY = c.DACPerMM(true)
+	status.MirrorX, status.MirrorY = c.axisNegate()
 }
 
 // ---------------------------------------------------------------------------
@@ -379,48 +392,58 @@ func (b *sCurveBuilder) edge(x, y uint16, steps int, dwell time.Duration) {
 	b.x, b.y = x, y
 }
 
-// previewLoop 紅光預覽一圈的點序列 (從 loop[0] 開始、回到 loop[0] 前結束，可無縫重複)
+// previewLoop 置中正方形 / 圓 / 十字 (舊介面)：= previewLoopRect(寬 = 高 = sizeMM、偏移 0)
 func previewLoop(c GalvoCalib, shape string, sizeMM float64) []previewPt {
-	half := sizeMM / 2.0
-	n := previewEdgeSteps(sizeMM)
-	dwell := previewCornerDwell(sizeMM)
-	switch shape {
+	return previewLoopRect(c, PreviewRequest{Shape: shape, WidthMM: sizeMM, HeightMM: sizeMM})
+}
+
+// previewLoopRect 紅光預覽一圈的點序列 (從 loop[0] 開始、回到 loop[0] 前結束，可無縫重複)。
+// 外框 = WidthMM × HeightMM、中心 (OffsetXMM, OffsetYMM)；p 應已 normalized()。
+// 方框四角 (左上 → 右上 → 右下 → 左下)：水平邊步數依寬、垂直邊步數依高 (previewEdgeSteps)，每邊雙餘弦 S 曲線，
+// 轉角 10 ms 時間煞車 → 任何長寬比都是銳利 90° 轉角。圓 → 橢圓 (半軸 = 寬 / 2、高 / 2)；十字 → 水平長 = 寬、垂直長 = 高。
+func previewLoopRect(c GalvoCalib, p PreviewRequest) []previewPt {
+	hx, hy := p.WidthMM/2.0, p.HeightMM/2.0
+	ox, oy := p.OffsetXMM, p.OffsetYMM
+	at := func(x, y float64) (uint16, uint16) { return c.mmToGalvoDAC(ox+x, oy+y, true) }
+	nx, ny := previewEdgeSteps(p.WidthMM), previewEdgeSteps(p.HeightMM)
+	dwell := previewCornerDwell(math.Max(p.WidthMM, p.HeightMM))
+	switch p.Shape {
 	case "circle": // 圓沒有轉角：等角速度 72..96 點
-		cnt := clampInt(int(math.Round(72+(sizeMM-2)/88*24)), 72, 96)
+		cnt := clampInt(int(math.Round(72+(math.Max(p.WidthMM, p.HeightMM)-2)/88*24)), 72, 96)
 		pts := make([]previewPt, 0, cnt)
 		for i := 0; i < cnt; i++ {
 			ang := float64(i) / float64(cnt) * 2.0 * math.Pi
-			x, y := c.mmToGalvoDAC(half*math.Cos(ang), half*math.Sin(ang), true)
+			x, y := at(hx*math.Cos(ang), hy*math.Sin(ang))
 			pts = append(pts, previewPt{x: x, y: y})
 		}
 		return pts
 	case "cross":
-		lx, ly := c.mmToGalvoDAC(-half, 0, true)
-		rx, ry := c.mmToGalvoDAC(half, 0, true)
-		cx, cy := c.mmToGalvoDAC(0, 0, true)
-		tx, ty := c.mmToGalvoDAC(0, half, true)
-		bx, by := c.mmToGalvoDAC(0, -half, true)
-		hn := (n + 1) / 2
+		lx, ly := at(-hx, 0)
+		rx, ry := at(hx, 0)
+		cx, cy := at(0, 0)
+		tx, ty := at(0, hy)
+		bx, by := at(0, -hy)
+		hnx, hny := (nx+1)/2, (ny+1)/2
 		b := &sCurveBuilder{}
 		b.start(lx, ly, dwell)
-		b.edge(rx, ry, n, dwell) // 水平線：左 → 右
-		b.edge(cx, cy, hn, 0)
-		b.edge(tx, ty, hn, dwell) // 垂直線：上 → 下
-		b.edge(bx, by, n, dwell)
-		b.edge(cx, cy, hn, 0)
-		b.edge(lx, ly, hn, 0) // 回起點 (下一圈開頭停留)
+		b.edge(rx, ry, nx, dwell) // 水平線：左 → 右
+		b.edge(cx, cy, hnx, 0)
+		b.edge(tx, ty, hny, dwell) // 垂直線：上 → 下
+		b.edge(bx, by, ny, dwell)
+		b.edge(cx, cy, hny, 0)
+		b.edge(lx, ly, hnx, 0) // 回起點 (下一圈開頭停留)
 		return b.pts[:len(b.pts)-1]
-	default: // square
-		x0, y0 := c.mmToGalvoDAC(-half, half, true)
-		x1, y1 := c.mmToGalvoDAC(half, half, true)
-		x2, y2 := c.mmToGalvoDAC(half, -half, true)
-		x3, y3 := c.mmToGalvoDAC(-half, -half, true)
+	default: // square / 矩形
+		x0, y0 := at(-hx, hy)
+		x1, y1 := at(hx, hy)
+		x2, y2 := at(hx, -hy)
+		x3, y3 := at(-hx, -hy)
 		b := &sCurveBuilder{}
 		b.start(x0, y0, dwell)
-		b.edge(x1, y1, n, dwell)
-		b.edge(x2, y2, n, dwell)
-		b.edge(x3, y3, n, dwell)
-		b.edge(x0, y0, n, 0) // 終點即下一圈起點 (下一圈開頭的停留)
+		b.edge(x1, y1, nx, dwell)
+		b.edge(x2, y2, ny, dwell)
+		b.edge(x3, y3, nx, dwell)
+		b.edge(x0, y0, ny, 0) // 終點即下一圈起點 (下一圈開頭的停留)
 		return b.pts[:len(b.pts)-1]
 	}
 }
@@ -853,6 +876,8 @@ type UsbLmcDriver struct {
 	previewing     atomic.Bool
 	stopFlag       atomic.Bool
 	previewEndUnix atomic.Int64
+	pendingLoop    atomic.Pointer[[]previewPt]    // 預覽中再按 F1 (外框改變) → 下一圈換成新外框
+	lastPreview    atomic.Pointer[PreviewRequest] // 最後一次紅光外框 (normalized)，/api/status preview_frame
 	lastX          atomic.Uint32
 	lastY          atomic.Uint32
 	cachedStatus   BoardStatus
@@ -865,6 +890,10 @@ func newUsbLmcDriver(ezcadDir string) *UsbLmcDriver {
 		allowEmission: os.Getenv(envAllowEmission) == "1",
 		outPort:       outPortIdle,
 		calib:         defaultGalvoCalib(),
+	}
+	d.calib.MirrorX, d.calib.MirrorY = envMirror()
+	if d.calib.MirrorX || d.calib.MirrorY {
+		log.Printf("[usblmc] 振鏡極性覆寫：%s=%v、%s=%v", envMirrorX, d.calib.MirrorX, envMirrorY, d.calib.MirrorY)
 	}
 	var st BoardStatus
 	loadMarkCfg7(ezcadDir, &d.calib, &st)
@@ -914,6 +943,9 @@ func (d *UsbLmcDriver) GetStatus() BoardStatus {
 			rem = 0
 		}
 		st.PreviewRemainSec = rem
+		if p := d.lastPreview.Load(); p != nil {
+			st.PreviewFrame = previewFrameText(true, *p)
+		}
 		st.GalvoX = uint16(d.lastX.Load())
 		st.GalvoY = uint16(d.lastY.Load())
 		st.OutputPortHex = fmt.Sprintf("0x%04X", outPortRedLight)
@@ -1057,11 +1089,11 @@ func (d *UsbLmcDriver) GotoXY(x uint16, y uint16) error {
 }
 
 func (d *UsbLmcDriver) RedLightPreview(sizeMM float64, speedParam int) error {
-	return d.StartShapePreview("square", sizeMM, speedParam, 3)
+	return d.StartShapePreview(squarePreview(sizeMM, 3))
 }
 
 func (d *UsbLmcDriver) StartContinuousPreview(sizeMM float64, speedParam int, timeoutSec int) error {
-	return d.StartShapePreview("square", sizeMM, speedParam, timeoutSec)
+	return d.StartShapePreview(squarePreview(sizeMM, timeoutSec))
 }
 
 func (d *UsbLmcDriver) StopPreview() error {
@@ -1123,6 +1155,13 @@ func (d *UsbLmcDriver) runPreview(h lmcCmdr, loop []previewPt) error {
 		return err
 	}
 	for !stop() {
+		if nl := d.pendingLoop.Swap(nil); nl != nil && len(*nl) > 0 {
+			loop = *nl
+			curX, curY := uint16(d.lastX.Load()), uint16(d.lastY.Load())
+			if ok, err := d.moveAlong(h, gotoPath(curX, curY, loop[0].x, loop[0].y), stop); err != nil || !ok {
+				return err
+			}
+		}
 		if err := d.runPreviewLoop(h, loop, stop); err != nil {
 			return err
 		}
@@ -1130,27 +1169,27 @@ func (d *UsbLmcDriver) runPreview(h lmcCmdr, loop []previewPt) error {
 	return nil
 }
 
-// StartShapePreview 紅光連續預覽：主機端逐點 opGotoXY (square / circle / cross)；
-// 方框 / 十字直線邊走雙餘弦 S 曲線，轉角 / 端點以 10 ms 時間停留煞車
-func (d *UsbLmcDriver) StartShapePreview(shape string, sizeMM float64, speedParam int, timeoutSec int) error {
+// StartShapePreview 紅光連續預覽：主機端逐點 opGotoXY (square / circle / cross；寬 × 高 + 中心偏移)；
+// 方框 / 十字直線邊走雙餘弦 S 曲線，轉角 / 端點以 10 ms 時間停留煞車。
+// 預覽進行中再次呼叫：延長逾時，並於下一圈換成新外框 (不中斷紅光)。
+func (d *UsbLmcDriver) StartShapePreview(req PreviewRequest) error {
+	timeoutSec := req.TimeoutSec
 	if timeoutSec <= 0 || timeoutSec > 120 {
 		timeoutSec = 30
 	}
+	norm := req.normalized()
+	loop := previewLoopRect(d.calib, norm) // StepDelayMs 不影響步數 (N 只依邊長)
+	d.lastPreview.Store(&norm)
 	if d.previewing.Load() {
+		d.pendingLoop.Store(&loop)
 		d.previewEndUnix.Store(time.Now().Add(time.Duration(timeoutSec) * time.Second).Unix())
 		return nil
 	}
-	if sizeMM < 2 {
-		sizeMM = 15
-	}
-	if sizeMM > 90 {
-		sizeMM = 90
-	}
 
+	d.pendingLoop.Store(nil)
 	d.stopFlag.Store(false)
 	d.previewing.Store(true)
 	d.previewEndUnix.Store(time.Now().Add(time.Duration(timeoutSec) * time.Second).Unix())
-	loop := previewLoop(d.calib, shape, sizeMM) // speedParam 不再影響步數 (N 只依尺寸)
 
 	go func() {
 		d.mu.Lock()

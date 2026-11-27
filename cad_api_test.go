@@ -136,3 +136,87 @@ func TestVectorMarkAPI(t *testing.T) {
 		}
 	}
 }
+
+// vectorCallCounter：只實作 ExecuteVectorMark；其他方法未實作（被呼叫會 panic）。
+type vectorCallCounter struct {
+	LaserController
+	calls int
+}
+
+func (c *vectorCallCounter) ExecuteVectorMark(VectorMarkRequest) error { c.calls++; return nil }
+
+func TestPreviewHatchAPI(t *testing.T) {
+	ctl := &vectorCallCounter{}
+	mux := http.NewServeMux()
+	registerCADRoutes(mux, ctl)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	frame := square(0, 0, 40, 20)
+	frame.NoHatch = true
+	req := VectorMarkRequest{WidthMM: 40, HeightMM: 20, HatchStepMM: 0.5, CrossHatch: true,
+		Polylines: []VectorPolyline{frame, square(5, 5, 10, 15), square(15, 5, 20, 15), {Points: [][2]float64{{1, 1}, {39, 1}}}}}
+	b, _ := json.Marshal(req)
+	resp, err := http.Post(srv.URL+"/api/vector/preview-hatch", "application/json", bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out hatchPreviewResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	want := vectorHatchSegments(req)
+	if resp.StatusCode != 200 || !out.OK || out.HatchLineCount != len(want) || len(out.HatchLines) != len(want) || out.DisplayStride != 1 {
+		t.Fatalf("preview: %d %+v (want %d lines)", resp.StatusCode, out.HatchLineCount, len(want))
+	}
+	for i, s := range want {
+		if out.HatchLines[i] != [4]float64{cadRound(s.x1), cadRound(s.y1), cadRound(s.x2), cadRound(s.y2)} {
+			t.Fatalf("line %d = %v, generator %+v", i, out.HatchLines[i], s)
+		}
+	}
+	if out.ContourCount != 4 || out.FilledCount != 2 || out.NoHatchCount != 1 || !out.CrossHatch ||
+		out.EstimatedCmds != estimateVectorItems(req, len(want)) || out.HatchLengthMM <= 0 {
+		t.Fatalf("counts: %+v", out)
+	}
+	if ctl.calls != 0 {
+		t.Fatalf("preview must never call the laser controller (calls=%d)", ctl.calls)
+	}
+
+	// 大量填充線：等距抽樣到 <= 15000 條，hatch_line_count 仍為實際數量
+	big := VectorMarkRequest{WidthMM: 90, HeightMM: 90, HatchStepMM: 0.03, CrossHatch: true}
+	for x := 0.0; x < 88; x += 11 { // 8 欄 → 每條水平掃描線 8 段，總數遠超過 15000
+		big.Polylines = append(big.Polylines, square(x+1, 1, x+10, 89))
+	}
+	full := len(vectorHatchSegments(big))
+	b, _ = json.Marshal(big)
+	resp, err = http.Post(srv.URL+"/api/vector/preview-hatch", "application/json", bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out = hatchPreviewResponse{}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	resp.Body.Close()
+	if full <= maxPreviewHatchLines || out.HatchLineCount != full || out.DisplayStride < 2 ||
+		len(out.HatchLines) > maxPreviewHatchLines || len(out.HatchLines) != (full+out.DisplayStride-1)/out.DisplayStride {
+		t.Fatalf("downsample: full=%d count=%d stride=%d shown=%d", full, out.HatchLineCount, out.DisplayStride, len(out.HatchLines))
+	}
+
+	for _, bad := range []VectorMarkRequest{{WidthMM: 120, HeightMM: 10, Polylines: req.Polylines}, {WidthMM: 10, HeightMM: 10}} {
+		b, _ = json.Marshal(bad)
+		resp, err = http.Post(srv.URL+"/api/vector/preview-hatch", "application/json", bytes.NewReader(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 400 {
+			t.Fatalf("bad preview request → %d", resp.StatusCode)
+		}
+	}
+	if r, _ := http.Get(srv.URL + "/api/vector/preview-hatch"); r == nil || r.StatusCode != 405 {
+		t.Fatalf("GET preview-hatch must be 405")
+	}
+	if ctl.calls != 0 {
+		t.Fatalf("calls=%d", ctl.calls)
+	}
+}

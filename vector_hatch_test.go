@@ -175,3 +175,101 @@ func TestVectorMarkItemsCrossHatch(t *testing.T) {
 		t.Fatalf("items plain=%d cross=%d", len(plain), len(cross))
 	}
 }
+
+// covered：水平填充線（掃描線 y=py）是否蓋到 px。
+func covered(segs []hatchSegment, px, py float64) bool {
+	for _, s := range segs {
+		if s.y1 == s.y2 && math.Abs(s.y1-py) < 1e-9 && px >= math.Min(s.x1, s.x2) && px <= math.Max(s.x1, s.x2) {
+			return true
+		}
+	}
+	return false
+}
+
+// 銘板：外框 + 兩個「字」。外框參與 Even-Odd 時會反轉（填背景、字挖空）；外框 NoHatch 或刪除 → 只填字。
+func TestVectorHatchNoHatchOuterFrameFillsInnerShapes(t *testing.T) {
+	frame := square(0, 0, 40, 20)
+	glyphs := []VectorPolyline{square(5, 5, 10, 15), square(15, 5, 20, 15)}
+	base := VectorMarkRequest{WidthMM: 40, HeightMM: 20, HatchStepMM: 1}
+
+	inverted := base
+	inverted.Polylines = append([]VectorPolyline{frame}, glyphs...)
+	segs := vectorHatchSegments(inverted)
+	if !covered(segs, 2, 10.5) || covered(segs, 7.5, 10.5) {
+		t.Fatalf("with a filled outer frame the background must be filled and the glyph hollow (inverted)")
+	}
+
+	noHatchFrame := frame
+	noHatchFrame.NoHatch = true
+	fixed := base
+	fixed.Polylines = append([]VectorPolyline{noHatchFrame}, glyphs...)
+	segs = vectorHatchSegments(fixed)
+	if covered(segs, 2, 10.5) || !covered(segs, 7.5, 10.5) || !covered(segs, 17.5, 10.5) {
+		t.Fatalf("no_hatch frame: glyphs must be filled, background empty")
+	}
+
+	deleted := base
+	deleted.Polylines = glyphs
+	want := vectorHatchSegments(deleted)
+	if len(segs) != len(want) {
+		t.Fatalf("no_hatch frame (%d segs) must hatch exactly like a deleted frame (%d segs)", len(segs), len(want))
+	}
+	for i := range want {
+		if segs[i] != want[i] {
+			t.Fatalf("seg %d: %+v vs deleted-frame %+v", i, segs[i], want[i])
+		}
+	}
+}
+
+// NoHatch 只影響填充：外框輪廓仍送到控制卡（vectorMarkItems 比「刪除外框」多出外框 4+1 點）。
+func TestVectorMarkItemsNoHatchKeepsOutline(t *testing.T) {
+	calib := defaultGalvoCalib()
+	frame := square(0, 0, 40, 20)
+	frame.NoHatch = true
+	glyphs := []VectorPolyline{square(5, 5, 10, 15), square(15, 5, 20, 15)}
+	withFrame := VectorMarkRequest{WidthMM: 40, HeightMM: 20, HatchStepMM: 1, Polylines: append([]VectorPolyline{frame}, glyphs...)}
+	without := VectorMarkRequest{WidthMM: 40, HeightMM: 20, HatchStepMM: 1, Polylines: glyphs}
+	a, err := vectorMarkItems(calib, withFrame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := vectorMarkItems(calib, without)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a)-len(b) != 5 {
+		t.Fatalf("no_hatch frame must add exactly its 5 outline items: %d vs %d", len(a), len(b))
+	}
+	marks := 0
+	for _, it := range a[:5] {
+		if it.mark {
+			marks++
+		}
+	}
+	if marks != 4 {
+		t.Fatalf("frame outline = 1 jump + 4 marks, got %d marks", marks)
+	}
+}
+
+// estimateVectorItems（預覽回報的 estimated_cmds）必須與實機 vectorMarkItems 的點數相同。
+func TestEstimateVectorItemsMatchesVectorMarkItems(t *testing.T) {
+	calib := defaultGalvoCalib()
+	qr := qrPolylines(t)
+	qr.HatchStepMM, qr.CrossHatch = 0.08, true
+	frame := square(0, 0, 40, 20)
+	frame.NoHatch = true
+	open := VectorPolyline{Points: [][2]float64{{1, 1}, {39, 1}, {39, 19}}}
+	for i, req := range []VectorMarkRequest{
+		qr,
+		{WidthMM: 40, HeightMM: 20, HatchStepMM: 0.5, CrossHatch: true, Polylines: []VectorPolyline{frame, square(5, 5, 10, 15), open}},
+		{WidthMM: 40, HeightMM: 20, OutlineOnly: true, HatchStepMM: 0.5, Polylines: []VectorPolyline{square(5, 5, 10, 15)}},
+	} {
+		items, err := vectorMarkItems(calib, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := estimateVectorItems(req, len(vectorHatchSegments(req))); got != len(items) {
+			t.Fatalf("case %d: estimate %d != vectorMarkItems %d", i, got, len(items))
+		}
+	}
+}

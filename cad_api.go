@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -125,4 +126,82 @@ func registerCADRoutes(mux *http.ServeMux, controller LaserController) {
 			"cross_hatch":    req.CrossHatch && !req.OutlineOnly && req.HatchStepMM > 0,
 		})
 	})
+
+	// 打標前預覽：與 /api/vector/mark 相同的請求與填充演算法，只計算、不碰控制卡
+	mux.HandleFunc("/api/vector/preview-hatch", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, errors.New("Method Not Allowed"))
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxVectorMarkBodyBytes)
+		var req VectorMarkRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("JSON 格式錯誤或內容過大: %v", err))
+			return
+		}
+		if err := validateVectorMarkRequest(req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, previewHatch(req))
+	})
+}
+
+// maxPreviewHatchLines：回傳給瀏覽器繪製的填充線上限；超過時等距抽樣，hatch_line_count 仍為實際數量。
+const maxPreviewHatchLines = 15000
+
+type hatchPreviewResponse struct {
+	OK             bool         `json:"ok"`
+	ContourCount   int          `json:"contour_count"`    // 全部路徑（輪廓都會刻）
+	FilledCount    int          `json:"filled_count"`     // 參與填充的閉合路徑
+	NoHatchCount   int          `json:"no_hatch_count"`   // 標為只刻輪廓的路徑
+	HatchLineCount int          `json:"hatch_line_count"` // 實際填充線數
+	HatchLines     [][4]float64 `json:"hatch_lines"`      // [x0, y0, x1, y1]（mm，左上原點、Y 向下）
+	DisplayStride  int          `json:"display_stride"`   // 1 = 全部；>1 = 每 N 條取 1 條給畫面
+	EstimatedCmds  int          `json:"estimated_cmds"`   // 約等於送往控制卡的定位 / 雕刻點數（同 vectorMarkItems 計數）
+	HatchLengthMM  float64      `json:"hatch_length_mm"`  // 填充線總長（實際出光路徑長度的主要部分）
+	CrossHatch     bool         `json:"cross_hatch"`
+}
+
+func previewHatch(req VectorMarkRequest) hatchPreviewResponse {
+	segs := vectorHatchSegments(req)
+	res := hatchPreviewResponse{OK: true, ContourCount: len(req.Polylines), HatchLineCount: len(segs),
+		EstimatedCmds: estimateVectorItems(req, len(segs)), CrossHatch: req.CrossHatch && !req.OutlineOnly && req.HatchStepMM > 0}
+	for _, pl := range req.Polylines {
+		switch {
+		case pl.NoHatch:
+			res.NoHatchCount++
+		case pl.Closed && len(pl.Points) >= 3:
+			res.FilledCount++
+		}
+	}
+	stride := 1
+	if len(segs) > maxPreviewHatchLines {
+		stride = (len(segs) + maxPreviewHatchLines - 1) / maxPreviewHatchLines
+	}
+	res.DisplayStride = stride
+	res.HatchLines = make([][4]float64, 0, len(segs)/stride+1)
+	for i, s := range segs {
+		res.HatchLengthMM += math.Hypot(s.x2-s.x1, s.y2-s.y1)
+		if i%stride == 0 {
+			res.HatchLines = append(res.HatchLines, [4]float64{cadRound(s.x1), cadRound(s.y1), cadRound(s.x2), cadRound(s.y2)})
+		}
+	}
+	res.HatchLengthMM = math.Round(res.HatchLengthMM*10) / 10
+	return res
+}
+
+// estimateVectorItems：與 vectorMarkItems 相同的計數（每條輪廓：點數 + 閉合回起點 1；每條填充線：跳到起點 + 雕到終點）。
+func estimateVectorItems(req VectorMarkRequest, hatchLines int) int {
+	n := 2 * hatchLines
+	for _, pl := range req.Polylines {
+		if len(pl.Points) < 2 {
+			continue
+		}
+		n += len(pl.Points)
+		if pl.Closed {
+			n++
+		}
+	}
+	return n
 }

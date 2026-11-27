@@ -35,6 +35,10 @@
     .vec-editor .vp.sel { stroke: #C86D6D; stroke-width: 2.6; fill: rgba(200, 109, 109, 0.18); stroke-dasharray: none; }
     .vec-editor .hatch { stroke: #C8506A; stroke-width: 0.6; vector-effect: non-scaling-stroke; opacity: .75; fill: none; pointer-events: none; }
     .vec-editor .plate { fill: none; stroke: #B8C2CC; stroke-dasharray: 2 3; vector-effect: non-scaling-stroke; pointer-events: none; }
+    .vec-editor .redbox { fill: none; stroke: #D9534F; stroke-width: 1.2; stroke-dasharray: 6 4; vector-effect: non-scaling-stroke; opacity: .75; pointer-events: none; }
+    .f1-row { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; font-size: 14px; }
+    .f1-row label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+    .f1-row input[type=radio] { width: 16px; height: 16px; }
     .vec-editor .marquee { fill: rgba(108, 142, 173, 0.12); stroke: #6C8EAD; stroke-dasharray: 4 3; vector-effect: non-scaling-stroke; pointer-events: none; }
     .vec-legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--text-secondary); }
     .vec-legend i { display: inline-block; width: 18px; height: 0; border-top: 2px solid; vertical-align: middle; margin-right: 4px; }
@@ -140,6 +144,8 @@
         <button class="btn btn-ghost" id="btnDelete" onclick="deleteSelected()">🗑️ 刪除選取 (Delete)</button>
         <button class="btn btn-ghost" id="btnAutoStrip" onclick="autoStripFrame()">🪄 智慧移除最外框與角孔</button>
         <button class="btn btn-ghost" id="btnToggle" onclick="toggleNoHatch()">✏️ 切換：填充 / 只刻輪廓</button>
+        <button class="btn btn-ghost" id="btnMirrorX" onclick="mirrorPaths('x')" title="有選取：以選取範圍中心翻轉；未選取：全部路徑以銘板中心翻轉">⇄ 水平鏡像</button>
+        <button class="btn btn-ghost" id="btnMirrorY" onclick="mirrorPaths('y')" title="有選取：以選取範圍中心翻轉；未選取：全部路徑以銘板中心翻轉">⇅ 垂直鏡像</button>
         <button class="btn btn-ghost" id="btnUndo" onclick="undoEdit()">↩️ 復原</button>
         <button class="btn btn-ghost" id="btnRedo" onclick="redoEdit()">↪️ 重做</button>
         <button class="btn btn-ghost" id="btnReset" onclick="resetEditor()">🔄 重置原圖</button>
@@ -150,6 +156,7 @@
         <label><input type="checkbox" id="vecCross" checked> X+Y 十字交叉掃描</label>
         <label><input type="checkbox" id="vecOutline"> 全部只刻輪廓（不填充）</label>
         <label><input type="checkbox" id="hatchPreviewOn" checked> 👁️ 顯示實際雷射填充線預覽</label>
+        <label><input type="checkbox" id="redBoxOn" checked onchange="renderRedBox()"> 🔴 顯示 F1 紅光外框</label>
       </div>
       <div class="vec-canvas" id="vectorPreviewStage"></div>
       <div class="vec-legend">
@@ -159,6 +166,7 @@
         <span><i style="border-color:#C86D6D"></i>已選取</span>
         <span><i style="border-color:#C8506A"></i>實際雷射填充線</span>
         <span><i style="border-color:#B8C2CC; border-top-style:dashed"></i>銘板 / 雕刻範圍</span>
+        <span><i style="border-color:#D9534F; border-top-style:dashed"></i>F1 紅光外框</span>
       </div>
       <div id="vectorMeta" style="font-family:var(--font-mono); font-size:12px; font-weight:600;">-</div>
       <div id="hatchStats" style="font-family:var(--font-mono); font-size:12px; font-weight:600;"></div>
@@ -180,12 +188,22 @@
         <p class="card-desc">先用紅光外框確認雕刻位置，再設定填充與功率進行實際出光。</p>
       </div>
 
-      <div style="background:var(--bg-input); padding:16px; border-radius:var(--radius-md); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
-        <span id="finalDimText" style="font-family:var(--font-mono); font-weight:700;">範圍: 25 × 25 mm</span>
-        <div style="display:flex; gap:8px;">
-          <button class="btn btn-sage" onclick="previewBoxF1()">▶ 啟動 F1 紅光外框</button>
-          <button class="btn btn-sand" onclick="stopF1()">■ 停止紅光</button>
+      <div style="background:var(--bg-input); padding:16px; border-radius:var(--radius-md); display:flex; flex-direction:column; gap:10px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+          <div style="display:flex; flex-direction:column; gap:4px;">
+            <span id="finalDimText" style="font-family:var(--font-mono); font-weight:700;">範圍: 25 × 25 mm</span>
+            <span id="f1DimText" style="font-family:var(--font-mono); font-weight:700; color:#C0392B;">紅光外框尺寸：-</span>
+          </div>
+          <div style="display:flex; gap:8px;">
+            <button class="btn btn-sage" onclick="previewBoxF1()">▶ 啟動 F1 紅光外框</button>
+            <button class="btn btn-sand" onclick="stopF1()">■ 停止紅光</button>
+          </div>
         </div>
+        <div class="f1-row">
+          <label><input type="radio" name="f1Mode" value="tight" checked onchange="onF1ModeChange()"> 依雕刻圖元最大長寬 (預設)</label>
+          <label><input type="radio" name="f1Mode" value="doc" onchange="onF1ModeChange()"> 依原始圖紙全長寬</label>
+        </div>
+        <div id="f1Msg" style="font-size:13px; min-height:18px; color:var(--text-secondary);">紅光外框 = 實際會雕刻的所有路徑外接框，位置與 F2 雕刻相同；預覽中切換選項後再按 ▶ 會直接換成新外框。</div>
       </div>
 
       <div class="input-box" id="vecPresetBox" style="display:none;">
@@ -237,6 +255,7 @@
       if (n === 3) {
         document.getElementById('finalDimText').textContent =
           '雕刻範圍: ' + document.getElementById('svgW').value + ' × ' + document.getElementById('svgH').value + ' mm';
+        updateF1Text();
         updateFillSummary();
       }
     }
@@ -422,10 +441,24 @@
       const raw = [];
       let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
 
+      // 元素本身與祖先 <g> 的 transform（例如 potrace / CAD 匯出常見的 scale(1,-1) 上下翻轉、scale(-1,1) 左右翻轉）
+      // 必須套用；getPointAtLength 只回傳元素自身座標，忽略 transform 會讓圖形鏡像 / 位移。
+      const ctmToRoot = node => {
+        let m = new DOMMatrix();
+        for (let n = node; n && n !== svgEl; n = n.parentNode) {
+          const tl = n.transform && n.transform.baseVal;
+          if (tl && tl.numberOfItems) {
+            const c = tl.consolidate().matrix;
+            m = new DOMMatrix([c.a, c.b, c.c, c.d, c.e, c.f]).multiply(m);
+          }
+        }
+        return m;
+      };
       els.forEach(el => {
         if (typeof el.getTotalLength !== 'function') return;
         const dAttr = el.tagName.toLowerCase() === 'path' ? el.getAttribute('d') : null;
         const subDs = dAttr ? (dAttr.match(/[Mm][^Mm]*/g) || [dAttr]) : [null];
+        const m = ctmToRoot(el);
         subDs.forEach(subD => {
           let target = el;
           if (subD !== null) {
@@ -438,7 +471,8 @@
             const steps = Math.min(300, Math.max(4, Math.ceil(len * 2)));
             const pts = [];
             for (let s = 0; s <= steps; s++) {
-              const p = target.getPointAtLength((s / steps) * len);
+              const q = target.getPointAtLength((s / steps) * len);
+              const p = new DOMPoint(q.x, q.y).matrixTransform(m);
               pts.push([p.x, p.y]);
               if (p.x < minX) minX = p.x; if (p.y < minY) minY = p.y;
               if (p.x > maxX) maxX = p.x; if (p.y > maxY) maxY = p.y;
@@ -487,12 +521,52 @@
       document.body.appendChild(link); link.click(); document.body.removeChild(link);
     }
 
+    // F1 紅光外框：tight = 所有剩餘雕刻路徑的外接框；doc = 整張圖紙 (銘板) 範圍。
+    // 偏移 = 外框中心相對場中心 (mm，X 右正、Y 上正)；與 /api/vector/mark 的 (x − w/2, h/2 − y) 同一座標系。
+    function f1Mode() {
+      const r = document.querySelector('input[name="f1Mode"]:checked');
+      return r ? r.value : 'tight';
+    }
+    function f1Frame() {
+      const w = curW(), h = curH();
+      if (f1Mode() === 'doc' || !polylines.length) return { x0: 0, y0: 0, x1: w, y1: h, w, h, ox: 0, oy: 0, mode: 'doc' };
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      polylines.forEach(pl => { if (pl.points.length < 2) return; const b = bboxMM(pl, w, h); x0 = Math.min(x0, b.x0); y0 = Math.min(y0, b.y0); x1 = Math.max(x1, b.x1); y1 = Math.max(y1, b.y1); });
+      if (!isFinite(x0)) return { x0: 0, y0: 0, x1: w, y1: h, w, h, ox: 0, oy: 0, mode: 'doc' };
+      return { x0, y0, x1, y1, w: x1 - x0, h: y1 - y0, ox: (x0 + x1) / 2 - w / 2, oy: h / 2 - (y0 + y1) / 2, mode: 'tight' };
+    }
+    const fmt1 = v => (Math.round(v * 10) / 10).toFixed(1);
+    const fmtSigned = v => (v >= 0 ? '+' : '−') + fmt1(Math.abs(v));
+    function updateF1Text() {
+      const f = f1Frame();
+      vecEl('f1DimText').textContent = '紅光外框尺寸：' + fmt1(f.w) + ' × ' + fmt1(f.h) + ' mm' +
+        (f.mode === 'tight' ? '（中心偏移 X ' + fmtSigned(f.ox) + ' / Y ' + fmtSigned(f.oy) + ' mm）' : '（整張圖紙，置中）');
+    }
+    function onF1ModeChange() { updateF1Text(); renderRedBox(); }
+    function renderRedBox() {
+      const layer = document.getElementById('redBoxLayer');
+      if (!layer) return;
+      if (!vecEl('redBoxOn').checked || !polylines.length) { layer.innerHTML = ''; return; }
+      const f = f1Frame();
+      layer.innerHTML = '<rect class="redbox" x="' + n3(f.x0) + '" y="' + n3(f.y0) + '" width="' + n3(Math.max(f.w, 0.01)) + '" height="' + n3(Math.max(f.h, 0.01)) + '"/>';
+    }
+
     async function previewBoxF1() {
-      const maxDim = Math.max(parseFloat(document.getElementById('svgW').value) || 25, parseFloat(document.getElementById('svgH').value) || 25);
-      await fetch('/api/preview/start', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ Shape: 'square', SizeMM: maxDim, StepDelayMs: 2090, TimeoutSec: 30 })
-      });
+      const f = f1Frame(), msg = vecEl('f1Msg');
+      updateF1Text();
+      if (f.w > 95 || f.h > 95) { msg.style.color = 'var(--morandi-terra)'; msg.textContent = '⚠ 紅光外框超過 95 mm 安全範圍，後端會夾限為 95 mm'; }
+      try {
+        const r = await fetch('/api/preview/start', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ Shape: 'square', SizeMM: Math.max(f.w, f.h), width_mm: f.w, height_mm: f.h, offset_x_mm: f.ox, offset_y_mm: f.oy, StepDelayMs: 2090, TimeoutSec: 30 })
+        });
+        const j = await r.json().catch(() => ({ ok: false, error: 'HTTP ' + r.status }));
+        msg.style.color = j.ok ? 'var(--text-secondary)' : 'var(--morandi-terra)';
+        msg.textContent = j.ok ? '🔴 紅光外框 ' + fmt1(f.w) + ' × ' + fmt1(f.h) + ' mm（30 秒；預覽中切換選項後再按 ▶ 會直接換成新外框）' : '⚠ 紅光預覽失敗：' + (j.error || '未知錯誤');
+      } catch (e) {
+        msg.style.color = 'var(--morandi-terra)';
+        msg.textContent = '⚠ 無法連線至雷射服務：' + e;
+      }
     }
 
     async function stopF1() {
@@ -603,6 +677,21 @@
       commitEdit(() => { idx.forEach(i => { polylines[i].no_hatch = !allOutline; }); },
         '✏️ ' + idx.length + ' 條路徑改為「' + (allOutline ? '填充' : '只刻輪廓') + '」');
     }
+    // 鏡像：有選取 → 選取路徑以「選取範圍中心」翻轉；未選取 → 全部路徑以銘板中心翻轉（正規化座標 0..1，不改寬高）
+    function mirrorPaths(axis) {
+      if (!polylines.length) return;
+      const k = axis === 'x' ? 0 : 1, sel = selected.size > 0;
+      const idx = sel ? [...selected].filter(i => polylines[i]) : polylines.map((_, i) => i);
+      let c = 0.5;
+      if (sel) {
+        let lo = Infinity, hi = -Infinity;
+        idx.forEach(i => polylines[i].points.forEach(p => { lo = Math.min(lo, p[k]); hi = Math.max(hi, p[k]); }));
+        c = (lo + hi) / 2;
+      }
+      commitEdit(() => {
+        idx.forEach(i => { polylines[i].points = polylines[i].points.map(p => { const q = [p[0], p[1]]; q[k] = 2 * c - q[k]; return q; }); });
+      }, (axis === 'x' ? '⇄ 水平鏡像' : '⇅ 垂直鏡像') + '：' + (sel ? '選取的 ' + idx.length + ' 條路徑（以選取範圍中心）' : '全部 ' + idx.length + ' 條路徑（以銘板中心）') + '（可 ↩️ 復原）');
+    }
     // 外框：閉合且外接框面積 > 85% 雕刻範圍；角孔：四個角落的小圓形閉合路徑
     function autoStripFrame() {
       const w = curW(), h = curH(), total = w * h, small = 0.15 * Math.min(w, h);
@@ -652,6 +741,8 @@
       vecEl('btnReset').disabled = !editorOrig;
       vecEl('btnAutoStrip').disabled = !polylines.length;
       vecEl('btnCrop').disabled = !polylines.length;
+      vecEl('btnMirrorX').disabled = !polylines.length;
+      vecEl('btnMirrorY').disabled = !polylines.length;
     }
     function refreshSelection() {
       vecEl('vectorPreviewStage').querySelectorAll('path.vp').forEach(el => el.classList.toggle('sel', selected.has(+el.dataset.index)));
@@ -672,8 +763,10 @@
       }
       stage.innerHTML = '<svg class="vec-editor" xmlns="http://www.w3.org/2000/svg" viewBox="' + n3(-pad) + ' ' + n3(-pad) + ' ' + n3(w + 2 * pad) + ' ' + n3(h + 2 * pad) +
         '" preserveAspectRatio="xMidYMid meet"><rect class="plate" x="0" y="0" width="' + n3(w) + '" height="' + n3(h) + '"/><g id="pathLayer">' + paths +
-        '</g><g id="hatchLayer"></g><rect class="marquee" id="marquee" style="display:none"/></svg>';
+        '</g><g id="hatchLayer"></g><g id="redBoxLayer"></g><rect class="marquee" id="marquee" style="display:none"/></svg>';
       bindEditorEvents(stage.querySelector('svg'));
+      renderRedBox();
+      updateF1Text();
       const closed = polylines.filter(pl => pl.closed).length, outline = polylines.filter(pl => pl.closed && pl.no_hatch).length;
       vecEl('hatchStats').textContent = polylines.length ? '目前 ' + polylines.length + ' 條路徑：填充 ' + (closed - outline) + '、只刻輪廓 ' + outline + '、開放 ' + (polylines.length - closed) : '';
       updateEditorButtons();

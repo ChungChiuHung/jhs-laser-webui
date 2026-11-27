@@ -808,3 +808,244 @@ func TestLMCMarkSpeedScaling(t *testing.T) {
 	}
 	t.Logf("20mm QR moving mark steps: S:250=%d S:380=%d S:450=%d S:800=%d", count[250], count[380], count[450], count[800])
 }
+
+// ---------------------------------------------------------------------------
+// F1 紅光外框：雕刻圖元最大寬 × 高 + 中心偏移；振鏡極性 LASER_MIRROR_X / LASER_MIRROR_Y
+// ---------------------------------------------------------------------------
+
+func TestPreviewRequestNormalizeBackwardCompat(t *testing.T) {
+	cases := []struct {
+		in           PreviewRequest
+		w, h, ox, oy float64
+		size         float64
+		shape        string
+	}{
+		{PreviewRequest{SizeMM: 20}, 20, 20, 0, 0, 20, "square"},                               // 舊呼叫：只有 SizeMM
+		{PreviewRequest{}, 15, 15, 0, 0, 15, "square"},                                         // SizeMM <= 0 → 15
+		{PreviewRequest{Shape: "circle", SizeMM: 30, WidthMM: 50}, 30, 30, 0, 0, 30, "circle"}, // 只給寬 → 回退 SizeMM
+		{PreviewRequest{WidthMM: 80, HeightMM: 40, OffsetXMM: 5, OffsetYMM: -3}, 80, 40, 5, -3, 80, "square"},
+		{PreviewRequest{WidthMM: 200, HeightMM: 0.2, SizeMM: 9}, 95, 1, 0, 0, 95, "square"},                          // 寬高都 > 0 → 不回退 SizeMM，直接夾限
+		{PreviewRequest{WidthMM: 200, HeightMM: 0.5}, 95, 1, 0, 0, 95, "square"},                                     // 夾限 1..95
+		{PreviewRequest{WidthMM: 80, HeightMM: 40, OffsetXMM: 30, OffsetYMM: -60}, 80, 40, 7.5, -27.5, 80, "square"}, // 外框不超出 ±47.5
+	}
+	for i, c := range cases {
+		p := c.in.normalized()
+		if !near(p.WidthMM, c.w, 1e-9) || !near(p.HeightMM, c.h, 1e-9) || !near(p.OffsetXMM, c.ox, 1e-9) ||
+			!near(p.OffsetYMM, c.oy, 1e-9) || !near(p.SizeMM, c.size, 1e-9) || p.Shape != c.shape {
+			t.Fatalf("case %d: %+v → %+v", i, c.in, p)
+		}
+		if math.Abs(p.OffsetXMM)+p.WidthMM/2 > 47.5+1e-9 || math.Abs(p.OffsetYMM)+p.HeightMM/2 > 47.5+1e-9 {
+			t.Fatalf("case %d: frame leaves safe field: %+v", i, p)
+		}
+	}
+	if sq := previewLoop(defaultGalvoCalib(), "square", 20); len(sq) != len(previewLoopRect(defaultGalvoCalib(), PreviewRequest{SizeMM: 20}.normalized())) {
+		t.Fatal("SizeMM-only request must produce the legacy centred square")
+	}
+}
+
+// 80 × 40 mm、中心 (+5, −3)：四角 = mmToGalvoDAC(ox ± hx, oy ± hy, 紅光)，X / Y DAC 跨距不對稱且比例 = 2:1，
+// 中心偏移 = (5 × 1.02 + 1.0, −3 × 1.02 + 1.3) mm × 521.457 DAC/mm；水平邊步數依寬、垂直邊依高，轉角 10 ms 煞車。
+func TestLMCPreviewRectAsymmetricSpansAndOffset(t *testing.T) {
+	c := defaultGalvoCalib()
+	p := PreviewRequest{Shape: "square", WidthMM: 80, HeightMM: 40, OffsetXMM: 5, OffsetYMM: -3}.normalized()
+	loop := previewLoopRect(c, p)
+	nx, ny := previewEdgeSteps(80), previewEdgeSteps(40)
+	if nx != 48 || ny != 28 || len(loop) != 2*nx+2*ny {
+		t.Fatalf("edge steps nx=%d ny=%d len=%d", nx, ny, len(loop))
+	}
+	var corners [][2]uint16
+	for _, pt := range loop {
+		if pt.dwell == 10*time.Millisecond {
+			corners = append(corners, [2]uint16{pt.x, pt.y})
+		}
+	}
+	if len(corners) != 4 {
+		t.Fatalf("corners with braking dwell = %d", len(corners))
+	}
+	for i, cm := range [][2]float64{{5 - 40, -3 + 20}, {5 + 40, -3 + 20}, {5 + 40, -3 - 20}, {5 - 40, -3 - 20}} {
+		x, y := c.mmToGalvoDAC(cm[0], cm[1], true)
+		if corners[i] != [2]uint16{x, y} {
+			t.Fatalf("corner %d = %v, want %v", i, corners[i], [2]uint16{x, y})
+		}
+	}
+	dpm, _ := c.DACPerMM(false)
+	spanX := float64(corners[1][0]) - float64(corners[0][0])
+	spanY := float64(corners[0][1]) - float64(corners[3][1])
+	if !near(spanX, 80*1.02*dpm, 2) || !near(spanY, 40*1.02*dpm, 2) || !near(spanX/spanY, 2, 0.001) {
+		t.Fatalf("spans X=%.0f Y=%.0f (want %.0f / %.0f)", spanX, spanY, 80*1.02*dpm, 40*1.02*dpm)
+	}
+	cx := (float64(corners[0][0])+float64(corners[1][0]))/2 - 32768
+	cy := (float64(corners[0][1])+float64(corners[3][1]))/2 - 32768
+	if !near(cx, (5*1.02+1.0)*dpm, 2) || !near(cy, (-3*1.02+1.3)*dpm, 2) {
+		t.Fatalf("centre offset DAC = (%.0f, %.0f), want (%.0f, %.0f)", cx, cy, (5*1.02+1.0)*dpm, (-3*1.02+1.3)*dpm)
+	}
+	// 每條邊仍是雙餘弦 S 曲線 (轉角處步距最小)：第一條水平邊、第一條垂直邊
+	step := func(i int) float64 {
+		a, b := loop[i], loop[i+1]
+		return math.Hypot(float64(b.x)-float64(a.x), float64(b.y)-float64(a.y))
+	}
+	if !(step(0) < step(nx/2-1)/4 && step(nx-1) < step(nx/2-1)/4) {
+		t.Fatal("horizontal edge is not an S-curve")
+	}
+	if !(step(nx) < step(nx+ny/2-1)/4 && step(nx+ny-1) < step(nx+ny/2-1)/4) {
+		t.Fatal("vertical edge is not an S-curve")
+	}
+	// 圓 → 橢圓、十字 → 寬 / 高各自長度
+	for _, shape := range []string{"circle", "cross"} {
+		l := previewLoopRect(c, PreviewRequest{Shape: shape, WidthMM: 80, HeightMM: 40, OffsetXMM: 5, OffsetYMM: -3}.normalized())
+		minX, maxX, minY, maxY := uint16(65535), uint16(0), uint16(65535), uint16(0)
+		for _, pt := range l {
+			minX, maxX = min(minX, pt.x), max(maxX, pt.x)
+			minY, maxY = min(minY, pt.y), max(maxY, pt.y)
+		}
+		sx, sy := float64(maxX-minX), float64(maxY-minY)
+		if !near(sx/sy, 2, 0.01) {
+			t.Fatalf("%s span ratio = %.3f, want 2", shape, sx/sy)
+		}
+	}
+}
+
+// 預覽進行中再按 F1 (外框改變)：下一圈改走新外框，不中斷、不出光
+func TestLMCPreviewSwapsFrameWhileRunning(t *testing.T) {
+	d := newUsbLmcDriver("")
+	d.previewEndUnix.Store(time.Now().Add(10 * time.Second).Unix())
+	oldLoop := previewLoop(d.calib, "square", 10)
+	newLoop := previewLoopRect(d.calib, PreviewRequest{WidthMM: 80, HeightMM: 40, OffsetXMM: 5, OffsetYMM: -3}.normalized())
+	d.pendingLoop.Store(&newLoop)
+	var corners [][2]uint16
+	for _, pt := range newLoop {
+		if pt.dwell > 0 {
+			corners = append(corners, [2]uint16{pt.x, pt.y})
+		}
+	}
+	r := &stopOnPos{recorder: recorder{t: t}, d: d, at: corners[2]}
+	if err := d.runPreview(r, oldLoop); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[[2]uint16]bool{}
+	for _, op := range r.ops {
+		if op[0] == opGotoXY {
+			seen[[2]uint16{op[1], op[2]}] = true
+		}
+		if op[0] == opEnableLaser || op[0] == opLaserSignalOn || op[0] == opIPGOpenMO {
+			t.Fatalf("preview must not emit (op 0x%04X)", op[0])
+		}
+	}
+	if !seen[corners[0]] || !seen[corners[1]] || !seen[corners[2]] {
+		t.Fatal("new 80x40 frame corners not traced")
+	}
+	oldCorner := [2]uint16{oldLoop[len(oldLoop)/4].x, oldLoop[len(oldLoop)/4].y} // 舊方框第二個轉角：不應走到
+	if seen[oldCorner] {
+		t.Fatal("old frame still traced after swap")
+	}
+	if d.pendingLoop.Load() != nil {
+		t.Fatal("pending frame must be consumed")
+	}
+}
+
+type stopOnPos struct {
+	recorder
+	d  *UsbLmcDriver
+	at [2]uint16
+}
+
+func (s *stopOnPos) cmd(op uint16, p ...uint16) (tagResult, error) {
+	if op == opGotoXY && len(p) >= 2 && p[0] == s.at[0] && p[1] == s.at[1] {
+		s.d.stopFlag.Store(true)
+	}
+	return s.recorder.cmd(op, p...)
+}
+
+// LASER_MIRROR_X / LASER_MIRROR_Y：對場中心鏡射 (x → 65536 − x / y → 65536 − y)，與 GALVONEGATE XOR，狀態回報實際生效值
+func TestLMCMirrorEnvToggles(t *testing.T) {
+	base := defaultGalvoCalib()
+	x0, y0 := base.mmToGalvoDAC(12.5, 7.25, false)
+	for _, tc := range []struct{ mx, my bool }{{true, false}, {false, true}, {true, true}} {
+		c := base
+		c.MirrorX, c.MirrorY = tc.mx, tc.my
+		x, y := c.mmToGalvoDAC(12.5, 7.25, false)
+		wantX, wantY := int(x0), int(y0)
+		if tc.mx {
+			wantX = 65536 - int(x0)
+		}
+		if tc.my {
+			wantY = 65536 - int(y0)
+		}
+		if math.Abs(float64(int(x)-wantX)) > 1 || math.Abs(float64(int(y)-wantY)) > 1 {
+			t.Fatalf("mirror %+v: (%d,%d) want (%d,%d)", tc, x, y, wantX, wantY)
+		}
+	}
+	// GALVONEGATE0 = 1 且 LASER_MIRROR_X = 1 → 互相抵消
+	c := base
+	c.Negate0, c.MirrorX = 1, true
+	if x, y := c.mmToGalvoDAC(12.5, 7.25, false); x != x0 || y != y0 {
+		t.Fatalf("negate XOR mirror must cancel: (%d,%d) vs (%d,%d)", x, y, x0, y0)
+	}
+
+	t.Setenv(envMirrorX, "1")
+	t.Setenv(envMirrorY, "")
+	d := newUsbLmcDriver(t.TempDir())
+	if !d.calib.MirrorX || d.calib.MirrorY {
+		t.Fatalf("env not applied: %+v", d.calib)
+	}
+	var st BoardStatus
+	loadMarkCfg7(t.TempDir(), &d.calib, &st) // GetStatus 重讀 markcfg7 也要保留 env 覆寫
+	if !d.calib.MirrorX || !st.MirrorX || st.MirrorY {
+		t.Fatalf("mirror lost after markcfg7 reload: calib=%v status=%v/%v", d.calib.MirrorX, st.MirrorX, st.MirrorY)
+	}
+	t.Setenv(envMirrorX, "0")
+	if d2 := newUsbLmcDriver(t.TempDir()); d2.calib.MirrorX || d2.calib.MirrorY {
+		t.Fatal("LASER_MIRROR_X=0 must not mirror")
+	}
+}
+
+// 方向鏈：CAD (DXF, Y 向上) → ParseDXFToVector (Y 向下) → vectorMarkItems → DAC。
+// 預設極性下 DAC 與 CAD 同向 (CAD +X → DAC +X、CAD +Y → DAC +Y，不鏡像)；SVG 上方 (y 小) → DAC +Y。
+// LASER_MIRROR_X / Y 只翻轉對應軸。
+func TestVectorOrientationDXFAndSVGNotMirrored(t *testing.T) {
+	// 「L」形：豎筆在左、橫筆在下 (CAD 座標，Y 向上)；左上角 (0,30) 與右下角 (20,0)
+	dxf := dxfDoc(4, ent("LWPOLYLINE", "90", "6", "70", "1",
+		"10", "0", "20", "0", "10", "20", "20", "0", "10", "20", "20", "5",
+		"10", "5", "20", "5", "10", "5", "20", "30", "10", "0", "20", "30"))
+	res, err := ParseDXFToVector(strings.NewReader(dxf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := VectorMarkRequest{WidthMM: res.WidthMM, HeightMM: res.HeightMM, Polylines: res.Polylines, OutlineOnly: true, ScaleX: 1, ScaleY: 1}
+	dacOf := func(c GalvoCalib, cadX, cadY float64) [2]uint16 {
+		x, y := c.mmToGalvoDAC(cadX-res.WidthMM/2, cadY-res.HeightMM/2, false)
+		return [2]uint16{x, y}
+	}
+	for _, tc := range []struct{ mx, my bool }{{false, false}, {true, false}, {false, true}} {
+		c := defaultGalvoCalib()
+		c.MirrorX, c.MirrorY = tc.mx, tc.my
+		items, err := vectorMarkItems(c, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[[2]uint16]bool{}
+		for _, it := range items {
+			got[[2]uint16{it.x, it.y}] = true
+		}
+		// 每個 CAD 頂點都必須落在「CAD 座標直接換算」的 DAC 上 (同向、不鏡像，除非 env 指定)
+		for _, v := range [][2]float64{{0, 0}, {20, 0}, {20, 5}, {5, 5}, {5, 30}, {0, 30}} {
+			if !got[dacOf(c, v[0], v[1])] {
+				t.Fatalf("mirror %+v: CAD vertex %v not at expected DAC %v", tc, v, dacOf(c, v[0], v[1]))
+			}
+		}
+		topLeft, bottomRight := dacOf(c, 0, 30), dacOf(c, 20, 0)
+		if (topLeft[0] < bottomRight[0]) == tc.mx || (topLeft[1] > bottomRight[1]) == tc.my {
+			t.Fatalf("mirror %+v: top-left %v vs bottom-right %v", tc, topLeft, bottomRight)
+		}
+	}
+	// SVG / 編輯器座標 (左上原點、Y 向下)：上方的點 → DAC +Y、左方的點 → DAC −X
+	svgReq := VectorMarkRequest{WidthMM: 20, HeightMM: 10, OutlineOnly: true, ScaleX: 1, ScaleY: 1,
+		Polylines: []VectorPolyline{{Points: [][2]float64{{1, 1}, {19, 9}}}}}
+	items, err := vectorMarkItems(defaultGalvoCalib(), svgReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !(items[0].x < lmcCenter && items[0].y > lmcCenter && items[1].x > lmcCenter && items[1].y < lmcCenter) {
+		t.Fatalf("SVG top-left → DAC (%d,%d), bottom-right → (%d,%d)", items[0].x, items[0].y, items[1].x, items[1].y)
+	}
+}
