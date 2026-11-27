@@ -634,8 +634,8 @@ defer d.procClose.Call()
 if req.SizeMM < 1 {
 req.SizeMM = 10
 }
-if req.SizeMM > 90 {
-req.SizeMM = 90
+if req.SizeMM > markFieldMaxMM {
+req.SizeMM = markFieldMaxMM
 }
 if req.ScaleX < 0.7 || req.ScaleX > 1.3 {
 req.ScaleX = 1.0
@@ -991,8 +991,8 @@ func (d *WindowsJczDriver) ExecuteVectorMark(req VectorMarkRequest) error {
 if len(req.Polylines) == 0 {
 return fmt.Errorf("沒有可雕刻的 SVG 向量路徑")
 }
-if req.WidthMM <= 0 || req.HeightMM <= 0 || req.WidthMM > 95 || req.HeightMM > 95 {
-return fmt.Errorf("SVG 實體尺寸超出安全工作區範圍 (1~95 mm)")
+if req.WidthMM <= 0 || req.HeightMM <= 0 || req.WidthMM > markFieldMaxMM || req.HeightMM > markFieldMaxMM {
+return fmt.Errorf("SVG 實體尺寸超出工作區範圍 (1~%g mm)", markFieldMaxMM)
 }
 
 d.stopFlag.Store(true)

@@ -338,7 +338,7 @@ func (p queueParams) empty() bool {
 		p.HatchStepMM == nil && p.CrossHatch == nil && p.NoBorder == nil && p.MaterialPreset == nil && p.Material == nil
 }
 
-// validate：size_mm 1..95、power_pct 1..100、speed_word 1..65535 整數、freq_khz 0 (= 20 kHz) 或 4..100、hatch_step_mm >= 0
+// validate：size_mm 1..110、power_pct 1..100、speed_word 1..65535 整數、freq_khz 0 (= 20 kHz) 或 4..100、hatch_step_mm >= 0
 func (p queueParams) validate() error {
 	bad := func(name string, v float64) error { return fmt.Errorf("%s 超出範圍: %v", name, v) }
 	if v := p.MaterialPreset; v != nil && strings.TrimSpace(*v) != "" {
@@ -349,8 +349,8 @@ func (p queueParams) validate() error {
 	if v := p.Material; v != nil && len([]rune(strings.TrimSpace(*v))) > 64 {
 		return fmt.Errorf("material 標籤過長 (最多 64 字)")
 	}
-	if v := p.SizeMM; v != nil && !(*v >= 1 && *v <= 95) {
-		return bad("size_mm (1..95)", *v)
+	if v := p.SizeMM; v != nil && !(*v >= 1 && *v <= markFieldMaxMM) {
+		return bad("size_mm (1..110)", *v)
 	}
 	if v := p.PowerPct; v != nil && !(*v >= 1 && *v <= 100) {
 		return bad("power_pct (1..100)", *v)
@@ -749,8 +749,8 @@ func registerQueueRoutes(mux *http.ServeMux, ctl LaserController, store *QueueSt
 		switch action {
 		case "start":
 			if size != it.SizeMM {
-				if !(size >= 1 && size <= 95) {
-					writeErr(w, 400, fmt.Errorf("size_mm 超出範圍 (1..95): %v", size))
+				if !(size >= 1 && size <= markFieldMaxMM) {
+					writeErr(w, 400, fmt.Errorf("size_mm 超出範圍 (1..%g): %v", markFieldMaxMM, size))
 					return
 				}
 				store.UpdateParams(it.ID, queueParams{SizeMM: &size})

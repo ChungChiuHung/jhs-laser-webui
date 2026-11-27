@@ -99,11 +99,11 @@
       <div class="control-grid">
         <div class="input-box">
           <label>目標寬度 (mm)</label>
-          <input type="number" id="svgW" value="25" min="1" max="90" step="0.5" oninput="syncAspect('w')">
+          <input type="number" id="svgW" value="25" min="1" max="110" step="0.5" oninput="syncAspect('w')">
         </div>
         <div class="input-box">
           <label>目標高度 (mm，等比例)</label>
-          <input type="number" id="svgH" value="25" min="1" max="90" step="0.5" oninput="syncAspect('h')">
+          <input type="number" id="svgH" value="25" min="1" max="110" step="0.5" oninput="syncAspect('h')">
         </div>
       </div>
 
@@ -342,7 +342,7 @@
       const w = parseFloat(vecEl('svgW').value) || 0, h = parseFloat(vecEl('svgH').value) || 0;
       const pct = cadInfo.w > 0 ? (w / cadInfo.w) * 100 : (h / cadInfo.h) * 100;
       vecEl('cadScaleText').textContent = '縮放 ' + fmtMM(pct) + '%（CAD 原尺寸 ' + fmtMM(cadInfo.w) + ' × ' + fmtMM(cadInfo.h) + ' mm）' +
-        (w > 90 || h > 90 ? '　⚠ 超出 90 mm 工作區，請縮小寬度' : '');
+        (w > 110 || h > 110 ? '　⚠ 超出 110 mm 工作區，請縮小寬度' : '');
     }
 
     function traceRaster() {
@@ -554,7 +554,7 @@
     async function previewBoxF1() {
       const f = f1Frame(), msg = vecEl('f1Msg');
       updateF1Text();
-      if (f.w > 95 || f.h > 95) { msg.style.color = 'var(--morandi-terra)'; msg.textContent = '⚠ 紅光外框超過 95 mm 安全範圍，後端會夾限為 95 mm'; }
+      if (f.w > 110 || f.h > 110) { msg.style.color = 'var(--morandi-terra)'; msg.textContent = '⚠ 紅光外框超過 110 mm 場範圍，後端會夾限為 110 mm'; }
       try {
         const r = await fetch('/api/preview/start', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },

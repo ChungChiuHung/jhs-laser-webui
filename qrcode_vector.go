@@ -625,8 +625,8 @@ return QRVectorResponse{OK: false, Error: "請輸入要編碼的文字或網址 
 if req.SizeMM <= 0 {
 req.SizeMM = 20.0
 }
-if req.SizeMM > 95.0 {
-req.SizeMM = 95.0
+if req.SizeMM > markFieldMaxMM {
+req.SizeMM = markFieldMaxMM
 }
 quiet := req.QuietZone
 if quiet <= 0 {

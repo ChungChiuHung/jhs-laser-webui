@@ -551,8 +551,8 @@ func shapeMarkItems(c GalvoCalib, req MarkRequest) shapeMarkParams {
 	if req.SizeMM < 1 {
 		req.SizeMM = 10
 	}
-	if req.SizeMM > 90 {
-		req.SizeMM = 90
+	if req.SizeMM > markFieldMaxMM {
+		req.SizeMM = markFieldMaxMM
 	}
 	if req.ScaleX < 0.7 || req.ScaleX > 1.3 {
 		req.ScaleX = 1.0
@@ -670,8 +670,8 @@ func vectorMarkItems(c GalvoCalib, req VectorMarkRequest) ([]lmcItem, error) {
 	if len(req.Polylines) == 0 {
 		return nil, fmt.Errorf("沒有可雕刻的 SVG 向量路徑")
 	}
-	if req.WidthMM <= 0 || req.HeightMM <= 0 || req.WidthMM > 95 || req.HeightMM > 95 {
-		return nil, fmt.Errorf("SVG 實體尺寸超出安全工作區範圍 (1~95 mm)")
+	if req.WidthMM <= 0 || req.HeightMM <= 0 || req.WidthMM > markFieldMaxMM || req.HeightMM > markFieldMaxMM {
+		return nil, fmt.Errorf("SVG 實體尺寸超出工作區範圍 (1~%g mm)", markFieldMaxMM)
 	}
 	scaleX, scaleY := clampScale(req.ScaleX), clampScale(req.ScaleY)
 	halfW, halfH := req.WidthMM/2.0, req.HeightMM/2.0
@@ -1296,6 +1296,18 @@ func (d *UsbLmcDriver) markOn(h lmcCmdr, powerWord, halfPeriod uint16, prog [][]
 	return nil
 }
 
+// checkInField 雕刻點必須落在 markcfg7 FIELDSIZE 場範圍內 (±halfField mm = 中心 ±32767 × effectiveScale DAC)；
+// mmToGalvoDAC 會把超出 0..65535 的值靜默夾限 → 圖形邊緣被壓扁，因此超出即整筆拒絕 (未開光)。
+func checkInField(c GalvoCalib, items []lmcItem) error {
+	lim := 32767.0*c.effectiveScale() + 1.0 // +1 = 四捨五入容差
+	for _, it := range items {
+		if math.Abs(float64(it.x)-32768.0) > lim || math.Abs(float64(it.y)-32768.0) > lim {
+			return fmt.Errorf("雕刻範圍超出 %g × %g mm 場範圍 (請縮小尺寸或把 scale_x / scale_y 調回 1.0)，未開光", c.FieldSizeMM, c.FieldSizeMM)
+		}
+	}
+	return nil
+}
+
 // runMark 以 12-byte 直接指令雕刻 (不使用清單封包 / ExecuteList)
 func (d *UsbLmcDriver) runMark(items []lmcItem, powerWord, speedWord, halfPeriod uint16) error {
 	if err := d.emissionGate(); err != nil {
@@ -1303,6 +1315,9 @@ func (d *UsbLmcDriver) runMark(items []lmcItem, powerWord, speedWord, halfPeriod
 	}
 	if len(items) == 0 {
 		return fmt.Errorf("產生的雕刻指令為空")
+	}
+	if err := checkInField(d.calib, items); err != nil {
+		return err
 	}
 	prog := markProgram(items, speedWord)
 	d.stopFlag.Store(true) // 停止進行中的紅光預覽

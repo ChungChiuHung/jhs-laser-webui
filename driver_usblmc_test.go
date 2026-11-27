@@ -824,9 +824,9 @@ func TestPreviewRequestNormalizeBackwardCompat(t *testing.T) {
 		{PreviewRequest{}, 15, 15, 0, 0, 15, "square"},                                         // SizeMM <= 0 → 15
 		{PreviewRequest{Shape: "circle", SizeMM: 30, WidthMM: 50}, 30, 30, 0, 0, 30, "circle"}, // 只給寬 → 回退 SizeMM
 		{PreviewRequest{WidthMM: 80, HeightMM: 40, OffsetXMM: 5, OffsetYMM: -3}, 80, 40, 5, -3, 80, "square"},
-		{PreviewRequest{WidthMM: 200, HeightMM: 0.2, SizeMM: 9}, 95, 1, 0, 0, 95, "square"},                          // 寬高都 > 0 → 不回退 SizeMM，直接夾限
-		{PreviewRequest{WidthMM: 200, HeightMM: 0.5}, 95, 1, 0, 0, 95, "square"},                                     // 夾限 1..95
-		{PreviewRequest{WidthMM: 80, HeightMM: 40, OffsetXMM: 30, OffsetYMM: -60}, 80, 40, 7.5, -27.5, 80, "square"}, // 外框不超出 ±47.5
+		{PreviewRequest{WidthMM: 200, HeightMM: 0.2, SizeMM: 9}, 110, 1, 0, 0, 110, "square"},                     // 寬高都 > 0 → 不回退 SizeMM，直接夾限
+		{PreviewRequest{WidthMM: 200, HeightMM: 0.5}, 110, 1, 0, 0, 110, "square"},                                // 夾限 1..110
+		{PreviewRequest{WidthMM: 80, HeightMM: 40, OffsetXMM: 30, OffsetYMM: -60}, 80, 40, 15, -35, 80, "square"}, // 外框不超出 ±55
 	}
 	for i, c := range cases {
 		p := c.in.normalized()
@@ -834,7 +834,7 @@ func TestPreviewRequestNormalizeBackwardCompat(t *testing.T) {
 			!near(p.OffsetYMM, c.oy, 1e-9) || !near(p.SizeMM, c.size, 1e-9) || p.Shape != c.shape {
 			t.Fatalf("case %d: %+v → %+v", i, c.in, p)
 		}
-		if math.Abs(p.OffsetXMM)+p.WidthMM/2 > 47.5+1e-9 || math.Abs(p.OffsetYMM)+p.HeightMM/2 > 47.5+1e-9 {
+		if math.Abs(p.OffsetXMM)+p.WidthMM/2 > markFieldMaxMM/2+1e-9 || math.Abs(p.OffsetYMM)+p.HeightMM/2 > markFieldMaxMM/2+1e-9 {
 			t.Fatalf("case %d: frame leaves safe field: %+v", i, p)
 		}
 	}
@@ -1047,5 +1047,76 @@ func TestVectorOrientationDXFAndSVGNotMirrored(t *testing.T) {
 	}
 	if !(items[0].x < lmcCenter && items[0].y > lmcCenter && items[1].x > lmcCenter && items[1].y < lmcCenter) {
 		t.Fatalf("SVG top-left → DAC (%d,%d), bottom-right → (%d,%d)", items[0].x, items[0].y, items[1].x, items[1].y)
+	}
+}
+
+// 110 × 110 mm 全場：雕刻四角落在中心 ±32767 × effectiveScale (未被 0..65535 夾限)、通過場範圍檢查；
+// scale_x > 1 讓圖形超出場範圍 → checkInField 整筆拒絕 (不靜默壓扁)
+func TestLMCFullField110Vector(t *testing.T) {
+	c := defaultGalvoCalib()
+	half := 32767.0 * c.effectiveScale()
+	req := VectorMarkRequest{WidthMM: 110, HeightMM: 110, Polylines: []VectorPolyline{
+		{Points: [][2]float64{{0, 0}, {110, 0}, {110, 110}, {0, 110}}, Closed: true},
+	}}
+	items, err := vectorMarkItems(c, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range items {
+		dx, dy := math.Abs(float64(it.x)-32768), math.Abs(float64(it.y)-32768)
+		if math.Abs(dx-half) > 1 || math.Abs(dy-half) > 1 {
+			t.Fatalf("110 mm corner not at ±%.0f DAC: %+v", half, it)
+		}
+	}
+	if err := checkInField(c, items); err != nil {
+		t.Fatalf("110 mm frame rejected: %v", err)
+	}
+	if _, err := vectorMarkItems(c, VectorMarkRequest{WidthMM: 110.5, HeightMM: 10, Polylines: req.Polylines}); err == nil {
+		t.Fatal("110.5 mm accepted")
+	}
+	req.ScaleX = 1.2
+	big, err := vectorMarkItems(c, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkInField(c, big); err == nil {
+		t.Fatal("110 mm × scale 1.2 not rejected")
+	}
+	if err := validateVectorMarkRequest(VectorMarkRequest{WidthMM: 110, HeightMM: 110, Polylines: req.Polylines}); err != nil {
+		t.Fatalf("API rejects 110 mm: %v", err)
+	}
+	if err := validateVectorMarkRequest(VectorMarkRequest{WidthMM: 110, HeightMM: 110, ScaleX: 1.2, Polylines: req.Polylines}); err == nil {
+		t.Fatal("API accepts 110 mm × scale 1.2")
+	}
+	if err := validateVectorMarkRequest(VectorMarkRequest{WidthMM: 100, HeightMM: 100, ScaleX: 1.1, ScaleY: 1.1, Polylines: req.Polylines}); err != nil {
+		t.Fatalf("API rejects 100 mm × 1.1 = 110 mm: %v", err)
+	}
+}
+
+// 110 × 110 mm 紅光外框 (含 REDLIGHTSCALE 1.02 + 偏移 1.0 / 1.3 mm) 仍在 DAC 範圍內、未被夾限
+func TestLMCPreview110FrameInDACRange(t *testing.T) {
+	c := defaultGalvoCalib()
+	pts := previewLoopRect(c, PreviewRequest{WidthMM: 110, HeightMM: 110}.normalized())
+	var minX, maxX, minY, maxY uint16 = 65535, 0, 65535, 0
+	for _, p := range pts {
+		minX, maxX = min(minX, p.x), max(maxX, p.x)
+		minY, maxY = min(minY, p.y), max(maxY, p.y)
+	}
+	if minX == 0 || minY == 0 || maxX == 65535 || maxY == 65535 {
+		t.Fatalf("110 mm red frame clipped: x %d..%d y %d..%d", minX, maxX, minY, maxY)
+	}
+	dpm, _ := c.DACPerMM(true)
+	if w := float64(maxX-minX) / dpm; math.Abs(w-110) > 0.05 {
+		t.Fatalf("red frame width %.3f mm", w)
+	}
+}
+
+func TestQueueSizeLimit110(t *testing.T) {
+	ok, bad := 110.0, 110.5
+	if err := (queueParams{SizeMM: &ok}).validate(); err != nil {
+		t.Fatalf("size 110 rejected: %v", err)
+	}
+	if err := (queueParams{SizeMM: &bad}).validate(); err == nil {
+		t.Fatal("size 110.5 accepted")
 	}
 }

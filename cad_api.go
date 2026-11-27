@@ -15,8 +15,8 @@ import (
 // 向量打標的請求 body 上限：DXF 細分後的折線點可能很多，比一般 JSON API（8 MiB）放寬。
 const maxVectorMarkBodyBytes = 16 << 20
 
-// maxVectorFieldMM：與 vectorMarkItems 的安全工作區一致（模擬驅動也要擋，避免 UI 以為成功）。
-const maxVectorFieldMM = 95.0
+// maxVectorFieldMM：與 vectorMarkItems 的工作區一致（模擬驅動也要擋，避免 UI 以為成功）。
+const maxVectorFieldMM = markFieldMaxMM
 
 type cadParseResponse struct {
 	OK       bool   `json:"ok"`
@@ -30,6 +30,17 @@ func validateVectorMarkRequest(req VectorMarkRequest) error {
 	}
 	if req.WidthMM <= 0 || req.HeightMM <= 0 || req.WidthMM > maxVectorFieldMM || req.HeightMM > maxVectorFieldMM {
 		return fmt.Errorf("實體尺寸超出安全工作區範圍 (寬、高需在 0~%g mm)", maxVectorFieldMM)
+	}
+	// 尺寸 × scale_x / scale_y (與驅動相同：0.7..1.3 以外視為 1.0) 也不可超出場範圍；
+	// 實機驅動另有 checkInField 逐點檢查，這裡讓模擬模式 / UI 同樣被擋下
+	eff := func(v float64) float64 {
+		if v < 0.7 || v > 1.3 {
+			return 1.0
+		}
+		return v
+	}
+	if req.WidthMM*eff(req.ScaleX) > maxVectorFieldMM+1e-9 || req.HeightMM*eff(req.ScaleY) > maxVectorFieldMM+1e-9 {
+		return fmt.Errorf("雕刻範圍超出 %g × %g mm 場範圍 (尺寸 × scale_x / scale_y)，未開光", maxVectorFieldMM, maxVectorFieldMM)
 	}
 	return nil
 }

@@ -90,7 +90,10 @@ OffsetYMM   float64 `json:"offset_y_mm"`
 
 const (
 previewMinMM     = 1.0
-previewMaxMM     = 95.0 // 安全場範圍 (110 mm 場扣除紅光比例 / 偏移餘量)
+// markFieldMaxMM 雕刻 / 紅光可用最大寬高 = markcfg7 FIELDSIZE (110 mm 場鏡全幅)；
+// 雕刻 DAC 是否超出場範圍另由 UsbLmcDriver.checkInField 擋下 (避免 scale_x / scale_y > 1 時被靜默夾扁)
+markFieldMaxMM   = 110.0
+previewMaxMM     = markFieldMaxMM
 previewDefaultMM = 15.0
 )
 
@@ -100,7 +103,7 @@ return PreviewRequest{Shape: "square", SizeMM: sizeMM, TimeoutSec: timeoutSec}
 }
 
 // normalized 向下相容：WidthMM 或 HeightMM <= 0 → 兩者 = SizeMM (SizeMM <= 0 → 15)；
-// 寬高夾限 1..95 mm；偏移夾限使整個外框留在 ±47.5 mm 安全範圍內；SizeMM = max(寬, 高)。
+// 寬高夾限 1..110 mm；偏移夾限使整個外框留在 ±55 mm 場範圍內；SizeMM = max(寬, 高)。
 func (p PreviewRequest) normalized() PreviewRequest {
 if p.Shape == "" {
 p.Shape = "square"

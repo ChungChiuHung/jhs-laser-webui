@@ -317,7 +317,7 @@ function paramsPanel(it, open) {
   return `<details class="params" id="pDetails" ${open ? 'open' : ''}><summary>雷射參數：<span id="psum"></span>（點擊調整）${it.params_customized ? ' <span class="pbadge">已綁定</span>' : ''}</summary>
       ${presetBlock(it.material_preset || '')}
       <div class="pgrid">
-        <div><label>尺寸 (mm)</label><input type="number" id="pSize" step="0.5" min="1" max="95" value="${v(it.size_mm)}"></div>
+        <div><label>尺寸 (mm)</label><input type="number" id="pSize" step="0.5" min="1" max="110" value="${v(it.size_mm)}"></div>
         <div><label>功率 (%)</label><input type="number" id="pPow" step="1" min="1" max="100" value="${v(it.power_pct)}"></div>
         <div><label>速度</label><input type="number" id="pSpd" step="10" min="1" value="${v(it.speed_word)}"></div>
         <div style="grid-column:span 2"><label>填充間距 (mm，0 = 僅外框)</label><input type="number" id="pHat" step="0.01" min="0" value="${v(it.hatch_step_mm)}"></div>
@@ -357,7 +357,7 @@ function paramsChanged() {
   syncPreset(); psum(); clearTimeout(pTimer);
   pTimer = setTimeout(async () => {
     const it = S.items.find(i => i.id === S.sel); if (!it) return;
-    const p = params(); if (!(p.size_mm >= 1 && p.size_mm <= 95)) return;
+    const p = params(); if (!(p.size_mm >= 1 && p.size_mm <= 110)) return;
     const j = await api('/api/qrcode/vector?text=' + encodeURIComponent(it.trace_url || it.token || it.lot_name) + '&size_mm=' + p.size_mm);
     if (j.ok) {
       S.qr = j;
