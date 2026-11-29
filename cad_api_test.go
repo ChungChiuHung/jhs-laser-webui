@@ -176,7 +176,7 @@ func TestPreviewHatchAPI(t *testing.T) {
 		}
 	}
 	if out.ContourCount != 4 || out.FilledCount != 2 || out.NoHatchCount != 1 || !out.CrossHatch ||
-		out.EstimatedCmds != estimateVectorItems(req, len(want)) || out.HatchLengthMM <= 0 {
+		out.EstimatedCmds != estimateVectorItems(req, want) || out.HatchLengthMM <= 0 {
 		t.Fatalf("counts: %+v", out)
 	}
 	if ctl.calls != 0 {

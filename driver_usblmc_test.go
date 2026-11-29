@@ -40,8 +40,15 @@ func TestLMCIoctlNumbers(t *testing.T) {
 	}
 }
 
-func TestLMCCalibCenterAndAspect(t *testing.T) {
+// flatCalib 預設校正但關閉 2D 失真補償 (驗證 Mode B 線性比例 / S 曲線 / 指令結構的既有測試用)
+func flatCalib() GalvoCalib {
 	c := defaultGalvoCalib()
+	c.DistKxRad, c.DistKxCross, c.DistKyRad, c.DistKyCross = 0, 0, 0, 0
+	return c
+}
+
+func TestLMCCalibCenterAndAspect(t *testing.T) {
+	c := flatCalib()
 	if x, y := c.mmToGalvoDAC(0, 0, false); x != 32768 || y != 32768 {
 		t.Fatalf("center = %d,%d", x, y)
 	}
@@ -221,7 +228,7 @@ func TestLMCGotoXYSequence(t *testing.T) {
 
 // Mode B (實機 60 × 60 mm A/B 測試驗證)：對稱比例 0.875275 → 基礎 521.457、紅光 531.886 DAC/mm
 func TestLMCCalibModeBSymmetric(t *testing.T) {
-	c := defaultGalvoCalib()
+	c := flatCalib()
 	if math.Abs(c.effectiveScale()-0.875275) > 1e-9 {
 		t.Fatalf("effective scale = %.6f", c.effectiveScale())
 	}
@@ -444,7 +451,7 @@ func dist16(ax, ay, bx, by uint16) float64 {
 
 // 20 × 20 mm QR：外框 + 長 jump 煞車停留 + 開光前後停留 + mark 步距 ≤ 64 DAC
 func TestLMCQRMarkProgramTiming(t *testing.T) {
-	c := defaultGalvoCalib()
+	c := flatCalib()
 	req := QRVectorRequest{Text: "LOT-2026-11-18-0001", SizeMM: 20, HatchStepMM: 0.1, SpeedWord: 2000}
 	vec := GenerateQRVector(req)
 	if !vec.OK || vec.QuietZone < 2 || math.Abs(vec.OverallMM-20) > 1e-6 {
@@ -453,7 +460,7 @@ func TestLMCQRMarkProgramTiming(t *testing.T) {
 	items := qrMarkItems(c, req, vec)
 
 	// 外框：jump 到左上 → 4 條 mark 邊，跨距 = 20 mm × 521.457 DAC/mm
-	if items[0].mark || !items[1].mark || !items[4].mark || items[4] != (lmcItem{mark: true, x: items[0].x, y: items[0].y}) {
+	if items[0].mark || !items[1].mark || !items[4].mark || items[4].x != items[0].x || items[4].y != items[0].y {
 		t.Fatalf("border frame missing: %+v", items[:5])
 	}
 	dx, _ := c.DACPerMM(false)
@@ -846,7 +853,7 @@ func TestPreviewRequestNormalizeBackwardCompat(t *testing.T) {
 // 80 × 40 mm、中心 (+5, −3)：四角 = mmToGalvoDAC(ox ± hx, oy ± hy, 紅光)，X / Y DAC 跨距不對稱且比例 = 2:1，
 // 中心偏移 = (5 × 1.02 + 1.0, −3 × 1.02 + 1.3) mm × 521.457 DAC/mm；水平邊步數依寬、垂直邊依高，轉角 10 ms 煞車。
 func TestLMCPreviewRectAsymmetricSpansAndOffset(t *testing.T) {
-	c := defaultGalvoCalib()
+	c := flatCalib()
 	p := PreviewRequest{Shape: "square", WidthMM: 80, HeightMM: 40, OffsetXMM: 5, OffsetYMM: -3}.normalized()
 	loop := previewLoopRect(c, p)
 	nx, ny := previewEdgeSteps(80), previewEdgeSteps(40)
@@ -1045,69 +1052,9 @@ func TestVectorOrientationDXFAndSVGNotMirrored(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !(items[0].x < lmcCenter && items[0].y > lmcCenter && items[1].x > lmcCenter && items[1].y < lmcCenter) {
-		t.Fatalf("SVG top-left → DAC (%d,%d), bottom-right → (%d,%d)", items[0].x, items[0].y, items[1].x, items[1].y)
-	}
-}
-
-// 110 × 110 mm 全場：雕刻四角落在中心 ±32767 × effectiveScale (未被 0..65535 夾限)、通過場範圍檢查；
-// scale_x > 1 讓圖形超出場範圍 → checkInField 整筆拒絕 (不靜默壓扁)
-func TestLMCFullField110Vector(t *testing.T) {
-	c := defaultGalvoCalib()
-	half := 32767.0 * c.effectiveScale()
-	req := VectorMarkRequest{WidthMM: 110, HeightMM: 110, Polylines: []VectorPolyline{
-		{Points: [][2]float64{{0, 0}, {110, 0}, {110, 110}, {0, 110}}, Closed: true},
-	}}
-	items, err := vectorMarkItems(c, req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, it := range items {
-		dx, dy := math.Abs(float64(it.x)-32768), math.Abs(float64(it.y)-32768)
-		if math.Abs(dx-half) > 1 || math.Abs(dy-half) > 1 {
-			t.Fatalf("110 mm corner not at ±%.0f DAC: %+v", half, it)
-		}
-	}
-	if err := checkInField(c, items); err != nil {
-		t.Fatalf("110 mm frame rejected: %v", err)
-	}
-	if _, err := vectorMarkItems(c, VectorMarkRequest{WidthMM: 110.5, HeightMM: 10, Polylines: req.Polylines}); err == nil {
-		t.Fatal("110.5 mm accepted")
-	}
-	req.ScaleX = 1.2
-	big, err := vectorMarkItems(c, req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := checkInField(c, big); err == nil {
-		t.Fatal("110 mm × scale 1.2 not rejected")
-	}
-	if err := validateVectorMarkRequest(VectorMarkRequest{WidthMM: 110, HeightMM: 110, Polylines: req.Polylines}); err != nil {
-		t.Fatalf("API rejects 110 mm: %v", err)
-	}
-	if err := validateVectorMarkRequest(VectorMarkRequest{WidthMM: 110, HeightMM: 110, ScaleX: 1.2, Polylines: req.Polylines}); err == nil {
-		t.Fatal("API accepts 110 mm × scale 1.2")
-	}
-	if err := validateVectorMarkRequest(VectorMarkRequest{WidthMM: 100, HeightMM: 100, ScaleX: 1.1, ScaleY: 1.1, Polylines: req.Polylines}); err != nil {
-		t.Fatalf("API rejects 100 mm × 1.1 = 110 mm: %v", err)
-	}
-}
-
-// 110 × 110 mm 紅光外框 (含 REDLIGHTSCALE 1.02 + 偏移 1.0 / 1.3 mm) 仍在 DAC 範圍內、未被夾限
-func TestLMCPreview110FrameInDACRange(t *testing.T) {
-	c := defaultGalvoCalib()
-	pts := previewLoopRect(c, PreviewRequest{WidthMM: 110, HeightMM: 110}.normalized())
-	var minX, maxX, minY, maxY uint16 = 65535, 0, 65535, 0
-	for _, p := range pts {
-		minX, maxX = min(minX, p.x), max(maxX, p.x)
-		minY, maxY = min(minY, p.y), max(maxY, p.y)
-	}
-	if minX == 0 || minY == 0 || maxX == 65535 || maxY == 65535 {
-		t.Fatalf("110 mm red frame clipped: x %d..%d y %d..%d", minX, maxX, minY, maxY)
-	}
-	dpm, _ := c.DACPerMM(true)
-	if w := float64(maxX-minX) / dpm; math.Abs(w-110) > 0.05 {
-		t.Fatalf("red frame width %.3f mm", w)
+	last := items[len(items)-1] // 失真補償啟用時中間有細分點，終點 = 最後一個項目
+	if !(items[0].x < lmcCenter && items[0].y > lmcCenter && last.x > lmcCenter && last.y < lmcCenter) {
+		t.Fatalf("SVG top-left → DAC (%d,%d), bottom-right → (%d,%d)", items[0].x, items[0].y, last.x, last.y)
 	}
 }
 
@@ -1118,5 +1065,280 @@ func TestQueueSizeLimit110(t *testing.T) {
 	}
 	if err := (queueParams{SizeMM: &bad}).validate(); err == nil {
 		t.Fatal("size 110.5 accepted")
+	}
+}
+
+// ===== 2D 失真補償 (2026-11-29 現場 110 × 110 mm 實測) =====
+
+// physFromDAC 測試用實體模型：DAC → 線性 mm (還原 Mode B 比例 / 反向) → 實測失真正向模型 → 實體 mm
+func physFromDAC(c GalvoCalib, dx, dy uint16) (float64, float64) {
+	s, h := c.effectiveScale(), c.halfField()
+	nx := (float64(dx) - 32768) / (32767 * s)
+	ny := (float64(dy) - 32768) / (32767 * s)
+	if negX, negY := c.axisNegate(); negX || negY {
+		if negX {
+			nx = -nx
+		}
+		if negY {
+			ny = -ny
+		}
+	}
+	return c.distorForward(nx*h, ny*h)
+}
+
+// 預設係數 = 實測正向模型：未補償 (線性) 指令的 110 mm 外框經模型後正好是現場量到的 111.5 / 109 / 112.5 / 114 mm
+func TestDistorDefaultsReproduceShopFloor(t *testing.T) {
+	c := defaultGalvoCalib()
+	if !c.distorActive() {
+		t.Fatal("2D distortion compensation must be on by default")
+	}
+	xm, _ := c.distorForward(55, 0)
+	xc, yc := c.distorForward(55, 55)
+	_, ym := c.distorForward(0, 55)
+	for _, v := range []struct {
+		name      string
+		got, want float64
+	}{{"X mid", 2 * xm, 111.5}, {"X corner", 2 * xc, 109.0}, {"Y mid", 2 * ym, 112.5}, {"Y corner", 2 * yc, 114.0}} {
+		if !near(v.got, v.want, 1e-9) {
+			t.Fatalf("%s = %.6f, shop floor %.1f", v.name, v.got, v.want)
+		}
+	}
+}
+
+// 補償後 (含 DAC 四捨五入、LASER_MIRROR_X 開 / 關)：外框中點與角落的實體長寬 = 110.00 ± 0.05 mm；中心 ±10 mm 誤差 < 0.02 mm
+func TestDistorPrewarpForwardModel110(t *testing.T) {
+	for _, mx := range []bool{false, true} {
+		c := defaultGalvoCalib()
+		c.MirrorX = mx
+		phys := func(x, y float64) (float64, float64) {
+			dx, dy := mustDAC(c, x, y)
+			return physFromDAC(c, dx, dy)
+		}
+		ax, _ := phys(55, 0)
+		bx, _ := phys(-55, 0)
+		cx, _ := phys(55, 55)
+		dx, _ := phys(-55, 55)
+		_, ay := phys(0, 55)
+		_, by := phys(0, -55)
+		_, cy := phys(55, 55)
+		_, dy := phys(55, -55)
+		for _, v := range []struct {
+			name string
+			w    float64
+		}{{"X mid", ax - bx}, {"X corner", cx - dx}, {"Y mid", ay - by}, {"Y corner", cy - dy}} {
+			if !near(v.w, 110, 0.05) {
+				t.Fatalf("mirror_x=%v %s = %.4f mm, want 110.00 ± 0.05", mx, v.name, v.w)
+			}
+		}
+		for _, p := range [][2]float64{{10, 0}, {-10, 0}, {0, 10}, {0, -10}} {
+			x, y := phys(p[0], p[1])
+			if !near(x, p[0], 0.02) || !near(y, p[1], 0.02) {
+				t.Fatalf("mirror_x=%v centre point %v → (%.4f, %.4f)", mx, p, x, y)
+			}
+		}
+		if x, y := c.prewarp(0, 0); x != 0 || y != 0 {
+			t.Fatalf("prewarp must keep the origin: (%g, %g)", x, y)
+		}
+	}
+}
+
+func mustDAC(c GalvoCalib, x, y float64) (uint16, uint16) { return c.mmToGalvoDAC(x, y, false) }
+
+// 110 × 110 mm 4 頂點外框：每邊細分 ≤ 4 mm、中點往補償方向彎、實體邊為直線；checkInField 以邏輯座標檢查 (不誤擋 pre-warp 後的角落)
+func TestDistorSubdivided110FrameBowsCompensating(t *testing.T) {
+	c := defaultGalvoCalib()
+	c.MirrorX = true // 與 live 相同
+	frame := []VectorPolyline{{Points: [][2]float64{{0, 0}, {110, 0}, {110, 110}, {0, 110}}, Closed: true}}
+	req := VectorMarkRequest{WidthMM: 110, HeightMM: 110, OutlineOnly: true, Polylines: frame}
+	items, err := vectorMarkItems(c, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1+4*28 || estimateVectorItems(req, vectorHatchSegments(req)) != len(items) {
+		t.Fatalf("items = %d (want 1 + 4 × 28), estimate %d", len(items), estimateVectorItems(req, vectorHatchSegments(req)))
+	}
+	find := func(x, y float64) lmcItem {
+		for _, it := range items {
+			if near(it.lx, x, 1e-9) && near(it.ly, y, 1e-9) {
+				return it
+			}
+		}
+		t.Fatalf("no item at (%g, %g)", x, y)
+		return lmcItem{}
+	}
+	for i := 1; i < len(items); i++ {
+		a, b := items[i-1], items[i]
+		if !b.mark || math.Hypot(b.lx-a.lx, b.ly-a.ly) > contourSubdivMM+1e-9 {
+			t.Fatalf("item %d: step %.3f mm mark=%v", i, math.Hypot(b.lx-a.lx, b.ly-a.ly), b.mark)
+		}
+		corner := math.Abs(b.lx) == 55 && math.Abs(b.ly) == 55
+		if b.pass == corner {
+			t.Fatalf("item %d (%g, %g): pass=%v, corner=%v", i, b.lx, b.ly, b.pass, corner)
+		}
+	}
+	off := func(v uint16) float64 { return math.Abs(float64(v) - 32768) }
+	topMid, topCorner := find(0, 55), find(55, 55)
+	if !(off(topMid.y) > off(topCorner.y)) {
+		t.Fatalf("top edge: mid |y| %.0f must exceed corner |y| %.0f DAC", off(topMid.y), off(topCorner.y))
+	}
+	rightMid := find(55, 0)
+	if !(off(rightMid.x) < off(topCorner.x)) {
+		t.Fatalf("right edge: mid |x| %.0f must be below corner |x| %.0f DAC", off(rightMid.x), off(topCorner.x))
+	}
+	for _, it := range items { // 實體：上 / 下邊 y = ±55、左 / 右邊 x = ±55 (直線)
+		px, py := physFromDAC(c, it.x, it.y)
+		if math.Abs(it.ly) == 55 && !near(math.Abs(py), 55, 0.03) || math.Abs(it.lx) == 55 && !near(math.Abs(px), 55, 0.03) {
+			t.Fatalf("edge point (%g, %g) lands at (%.3f, %.3f)", it.lx, it.ly, px, py)
+		}
+	}
+	if err := checkInField(c, items); err != nil {
+		t.Fatalf("110 mm frame rejected: %v", err)
+	}
+	req.ScaleX = 1.2
+	big, err := vectorMarkItems(c, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkInField(c, big); err == nil {
+		t.Fatal("110 mm × scale 1.2 not rejected")
+	}
+	if err := validateVectorMarkRequest(VectorMarkRequest{WidthMM: 110, HeightMM: 110, ScaleX: 1.2, Polylines: frame}); err == nil {
+		t.Fatal("API accepts 110 mm × scale 1.2")
+	}
+	if err := validateVectorMarkRequest(VectorMarkRequest{WidthMM: 110.5, HeightMM: 10, Polylines: frame}); err == nil {
+		t.Fatal("API accepts 110.5 mm")
+	}
+	if p := shapeMarkItems(c, MarkRequest{Shape: "square", SizeMM: 110}); len(p.items) != 1+4*28 || checkInField(c, p.items) != nil {
+		t.Fatalf("110 mm shape square: %d items, field %v", len(p.items), checkInField(c, p.items))
+	}
+	if p := shapeMarkItems(c, MarkRequest{Shape: "square", SizeMM: 110, ScaleX: 1.2}); checkInField(c, p.items) == nil {
+		t.Fatal("110 mm shape × scale 1.2 not rejected")
+	}
+}
+
+// 細分中間點不做頂點停留：pass 點在程式中只出現一次，頂點仍有 markDwell 重複
+func TestDistorPassPointsNoDwell(t *testing.T) {
+	c := defaultGalvoCalib()
+	b := &itemBuilder{c: c}
+	b.jump(-20, 30)
+	b.markTo(20, 30, contourSubdivMM)
+	if len(b.items) != 1+10 {
+		t.Fatalf("items = %d", len(b.items))
+	}
+	prog := markProgram(b.items, 450)
+	count := func(x, y uint16) int {
+		n := 0
+		for _, op := range prog {
+			if op[0] == opGotoXY && op[1] == x && op[2] == y {
+				n++
+			}
+		}
+		return n
+	}
+	for _, it := range b.items[1 : len(b.items)-1] {
+		if !it.pass || count(it.x, it.y) != 1 {
+			t.Fatalf("pass point %+v appears %d times", it, count(it.x, it.y))
+		}
+	}
+	end := b.items[len(b.items)-1]
+	if end.pass || count(end.x, end.y) < markDwell {
+		t.Fatalf("end vertex %+v appears %d times", end, count(end.x, end.y))
+	}
+}
+
+// 紅光偏移在硬體振鏡座標：LASER_MIRROR_X 翻轉圖面 X，但 REDLIGHTOFFSETX 的 DAC 方向不變 (舊版會反向 → 整框偏 2 × 1.0 mm)
+func TestDistorRedLightOffsetMirrorInvariant(t *testing.T) {
+	dpm, _ := flatCalib().DACPerMM(false)
+	for _, mirrorY := range []bool{false, true} {
+		var off [2][2]float64
+		var dir [2]float64
+		for i, mx := range []bool{false, true} {
+			c := defaultGalvoCalib()
+			c.MirrorX, c.MirrorY = mx, mirrorY
+			x0, y0 := c.mmToGalvoDAC(0, 0, true)
+			x1, _ := c.mmToGalvoDAC(20, 0, true)
+			off[i] = [2]float64{float64(x0) - 32768, float64(y0) - 32768}
+			dir[i] = float64(x1) - float64(x0)
+		}
+		if off[0] != off[1] || !near(off[0][0], 1.0*dpm, 1) || !near(off[0][1], 1.3*dpm, 1) {
+			t.Fatalf("mirror_y=%v: red offset DAC must not flip with MirrorX: %v vs %v (want %.0f / %.0f)", mirrorY, off[0], off[1], 1.0*dpm, 1.3*dpm)
+		}
+		if !(dir[0] > 0 && dir[1] < 0) {
+			t.Fatalf("graphic +X must flip with MirrorX: %v", dir)
+		}
+	}
+	// MirrorX = MirrorY = false：與舊公式 (先加偏移再換算) 完全相同 → 未鏡像的機台行為不變
+	c := flatCalib()
+	for _, p := range [][2]float64{{0, 0}, {30, -20}, {-55, 55}} {
+		x, y := c.mmToGalvoDAC(p[0], p[1], true)
+		s, h := c.effectiveScale(), c.halfField()
+		ox := 32768 + (p[0]*c.RedScaleX+c.RedOffsetX)/h*32767*s
+		oy := 32768 + (p[1]*c.RedScaleY+c.RedOffsetY)/h*32767*s
+		if !near(float64(x), ox, 0.51) || !near(float64(y), oy, 0.51) {
+			t.Fatalf("unmirrored red (%v) = (%d,%d), old formula (%.1f,%.1f)", p, x, y, ox, oy)
+		}
+	}
+	// 110 × 110 mm 紅光外框 (含失真補償 + 比例 + 偏移) 不被 DAC 夾限，轉角 = 同一 mmToGalvoDAC
+	live := defaultGalvoCalib()
+	live.MirrorX = true
+	loop := previewLoopRect(live, PreviewRequest{WidthMM: 110, HeightMM: 110}.normalized())
+	var corners [][2]uint16
+	for _, pt := range loop {
+		if pt.x == 0 || pt.y == 0 || pt.x == 65535 || pt.y == 65535 {
+			t.Fatalf("110 mm red frame clipped at %+v", pt)
+		}
+		if pt.dwell == 10*time.Millisecond {
+			corners = append(corners, [2]uint16{pt.x, pt.y})
+		}
+	}
+	for i, cm := range [][2]float64{{-55, 55}, {55, 55}, {55, -55}, {-55, -55}} {
+		if x, y := live.mmToGalvoDAC(cm[0], cm[1], true); len(corners) != 4 || corners[i] != [2]uint16{x, y} {
+			t.Fatalf("red corner %d = %v, want (%d,%d)", i, corners, x, y)
+		}
+	}
+}
+
+// LASER_DISTOR_* / LASER_RED_* env 覆寫：在 markcfg7 之後套用，GetStatus 重讀 markcfg7 也保留；無效值忽略並回報
+func TestCalibEnvOverridesPersistAcrossReload(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(dir, "plug"), 0o755)
+	cfg := "[LMC_CFG]\r\nFIELDSIZE=1.100000e+002\r\nREDLIGHTOFFSETX=1.000000e+000\r\nREDLIGHTOFFSETY=1.300000e+000\r\nREDLIGHTSCALE=1.020000e+000\r\nREDLIGHTSCALEY=1.020000e+000\r\n"
+	if err := os.WriteFile(filepath.Join(dir, "plug", "markcfg7"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(envDistorKxRad, "0.01")
+	t.Setenv(envDistorKxCross, "-0.02")
+	t.Setenv(envDistorKyRad, "0.03")
+	t.Setenv(envDistorKyCross, "0.004")
+	t.Setenv(envRedOffsetX, "-0.5")
+	t.Setenv(envRedOffsetY, "0.7")
+	t.Setenv(envRedScaleX, "1.01")
+	t.Setenv(envRedScaleY, "abc") // 無效 → 保留 markcfg7 的 1.02
+	d := newUsbLmcDriver(dir)
+	check := func(stage string, c GalvoCalib, st *BoardStatus) {
+		if c.DistKxRad != 0.01 || c.DistKxCross != -0.02 || c.DistKyRad != 0.03 || c.DistKyCross != 0.004 ||
+			c.RedOffsetX != -0.5 || c.RedOffsetY != 0.7 || c.RedScaleX != 1.01 || c.RedScaleY != 1.02 {
+			t.Fatalf("%s: calib %+v", stage, c)
+		}
+		if len(c.EnvOverrides) != 8 || !strings.Contains(strings.Join(c.EnvOverrides, ";"), envRedScaleY+"=abc (無效") {
+			t.Fatalf("%s: overrides %v", stage, c.EnvOverrides)
+		}
+		if st != nil && (!st.DistorActive || st.DistorKxRad != 0.01 || st.RedOffsetXMM != -0.5 || st.RedScaleY != 1.02 ||
+			len(st.CalibEnv) != 8 || !strings.HasPrefix(st.FieldSizeMM, "110x110mm") || !strings.Contains(st.FieldSizeMM, "2D 失真補償 啟用")) {
+			t.Fatalf("%s: status %+v", stage, st)
+		}
+	}
+	check("init", d.calib, nil)
+	var st BoardStatus
+	loadMarkCfg7(dir, &d.calib, &st) // = GetStatus 重讀
+	check("reload", d.calib, &st)
+
+	for _, k := range []string{envDistorKxRad, envDistorKxCross, envDistorKyRad, envDistorKyCross} {
+		t.Setenv(k, "0")
+	}
+	var st2 BoardStatus
+	loadMarkCfg7(dir, &d.calib, &st2)
+	if d.calib.distorActive() || st2.DistorActive || !strings.Contains(st2.FieldSizeMM, "2D 失真補償 關閉") {
+		t.Fatalf("all-zero env must disable compensation: %+v", st2)
 	}
 }

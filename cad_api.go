@@ -33,13 +33,7 @@ func validateVectorMarkRequest(req VectorMarkRequest) error {
 	}
 	// 尺寸 × scale_x / scale_y (與驅動相同：0.7..1.3 以外視為 1.0) 也不可超出場範圍；
 	// 實機驅動另有 checkInField 逐點檢查，這裡讓模擬模式 / UI 同樣被擋下
-	eff := func(v float64) float64 {
-		if v < 0.7 || v > 1.3 {
-			return 1.0
-		}
-		return v
-	}
-	if req.WidthMM*eff(req.ScaleX) > maxVectorFieldMM+1e-9 || req.HeightMM*eff(req.ScaleY) > maxVectorFieldMM+1e-9 {
+	if req.WidthMM*clampScale(req.ScaleX) > maxVectorFieldMM+1e-9 || req.HeightMM*clampScale(req.ScaleY) > maxVectorFieldMM+1e-9 {
 		return fmt.Errorf("雕刻範圍超出 %g × %g mm 場範圍 (尺寸 × scale_x / scale_y)，未開光", maxVectorFieldMM, maxVectorFieldMM)
 	}
 	return nil
@@ -177,7 +171,7 @@ type hatchPreviewResponse struct {
 func previewHatch(req VectorMarkRequest) hatchPreviewResponse {
 	segs := vectorHatchSegments(req)
 	res := hatchPreviewResponse{OK: true, ContourCount: len(req.Polylines), HatchLineCount: len(segs),
-		EstimatedCmds: estimateVectorItems(req, len(segs)), CrossHatch: req.CrossHatch && !req.OutlineOnly && req.HatchStepMM > 0}
+		EstimatedCmds: estimateVectorItems(req, segs), CrossHatch: req.CrossHatch && !req.OutlineOnly && req.HatchStepMM > 0}
 	for _, pl := range req.Polylines {
 		switch {
 		case pl.NoHatch:
@@ -202,16 +196,31 @@ func previewHatch(req VectorMarkRequest) hatchPreviewResponse {
 	return res
 }
 
-// estimateVectorItems：與 vectorMarkItems 相同的計數（每條輪廓：點數 + 閉合回起點 1；每條填充線：跳到起點 + 雕到終點）。
-func estimateVectorItems(req VectorMarkRequest, hatchLines int) int {
-	n := 2 * hatchLines
+// estimateVectorItems：與實機 vectorMarkItems（2D 失真補償啟用 = 預設）相同的計數：
+// 每條輪廓 = 起點 1 + 每段雕刻線依 contourSubdivMM 細分的段數（閉合再加回起點那段）；
+// 每條填充線 = 跳到起點 1 + 依 hatchSubdivMM 細分的段數。失真補償關閉時實機不細分，此值為上限。
+func estimateVectorItems(req VectorMarkRequest, segs []hatchSegment) int {
+	lg := vectorLogical(req)
+	n := 0
+	for _, h := range segs {
+		ax, ay := lg(h.x1, h.y1)
+		bx, by := lg(h.x2, h.y2)
+		n += 1 + subdivCount(ax, ay, bx, by, hatchSubdivMM)
+	}
 	for _, pl := range req.Polylines {
 		if len(pl.Points) < 2 {
 			continue
 		}
-		n += len(pl.Points)
+		x0, y0 := lg(pl.Points[0][0], pl.Points[0][1])
+		px, py := x0, y0
+		n++
+		for i := 1; i < len(pl.Points); i++ {
+			x, y := lg(pl.Points[i][0], pl.Points[i][1])
+			n += subdivCount(px, py, x, y, contourSubdivMM)
+			px, py = x, y
+		}
 		if pl.Closed {
-			n++
+			n += subdivCount(px, py, x0, y0, contourSubdivMM)
 		}
 	}
 	return n

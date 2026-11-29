@@ -39,6 +39,17 @@ RedDacPerMMX     float64 `json:"red_dac_per_mm_x,omitempty"`
 RedDacPerMMY     float64 `json:"red_dac_per_mm_y,omitempty"`
 MirrorX          bool    `json:"mirror_x"` // 實際生效的 X 反向 (GALVONEGATE0 XOR LASER_MIRROR_X)
 MirrorY          bool    `json:"mirror_y"` // 實際生效的 Y 反向 (GALVONEGATE1 XOR LASER_MIRROR_Y)
+// 實測 2D 失真正向模型係數 (實體 = 指令 × (1 + K_rad·軸² + K_cross·另一軸²)，正值 = 實際比指令大；驅動以反函數補償)
+DistorActive     bool     `json:"distor_active"`
+DistorKxRad      float64  `json:"distor_kx_rad"`
+DistorKxCross    float64  `json:"distor_kx_cross"`
+DistorKyRad      float64  `json:"distor_ky_rad"`
+DistorKyCross    float64  `json:"distor_ky_cross"`
+RedOffsetXMM     float64  `json:"red_offset_x_mm"` // 紅光偏移 (硬體振鏡座標，不受 LASER_MIRROR_X/Y 翻轉)
+RedOffsetYMM     float64  `json:"red_offset_y_mm"`
+RedScaleX        float64  `json:"red_scale_x"`
+RedScaleY        float64  `json:"red_scale_y"`
+CalibEnv         []string `json:"calib_env,omitempty"` // 生效中 / 無效被忽略的 LASER_DISTOR_* / LASER_RED_* 覆寫
 ErrorMsg         string `json:"error_msg,omitempty"`
 }
 

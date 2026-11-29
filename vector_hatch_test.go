@@ -160,7 +160,7 @@ func TestVectorHatchOutlineOnlyOpenPathsAndZeroStep(t *testing.T) {
 
 // 實機路徑：cross_hatch 讓 vectorMarkItems 多出一道垂直填充的指令（輪廓 4+1 點 + 每段填充 2 點）。
 func TestVectorMarkItemsCrossHatch(t *testing.T) {
-	calib := defaultGalvoCalib()
+	calib := flatCalib() // 結構計數：不含失真補償細分點
 	req := VectorMarkRequest{WidthMM: 10, HeightMM: 10, Polylines: []VectorPolyline{square(0, 0, 10, 10)}, HatchStepMM: 1}
 	plain, err := vectorMarkItems(calib, req)
 	if err != nil {
@@ -223,7 +223,7 @@ func TestVectorHatchNoHatchOuterFrameFillsInnerShapes(t *testing.T) {
 
 // NoHatch 只影響填充：外框輪廓仍送到控制卡（vectorMarkItems 比「刪除外框」多出外框 4+1 點）。
 func TestVectorMarkItemsNoHatchKeepsOutline(t *testing.T) {
-	calib := defaultGalvoCalib()
+	calib := flatCalib() // 結構計數：不含失真補償細分點
 	frame := square(0, 0, 40, 20)
 	frame.NoHatch = true
 	glyphs := []VectorPolyline{square(5, 5, 10, 15), square(15, 5, 20, 15)}
@@ -268,7 +268,7 @@ func TestEstimateVectorItemsMatchesVectorMarkItems(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := estimateVectorItems(req, len(vectorHatchSegments(req))); got != len(items) {
+		if got := estimateVectorItems(req, vectorHatchSegments(req)); got != len(items) {
 			t.Fatalf("case %d: estimate %d != vectorMarkItems %d", i, got, len(items))
 		}
 	}

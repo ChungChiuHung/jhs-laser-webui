@@ -124,7 +124,28 @@ type GalvoCalib struct {
 	// MirrorX / MirrorY：LASER_MIRROR_X / LASER_MIRROR_Y 實機極性覆寫 (不來自 markcfg7，GetStatus 重讀 markcfg7 時保留)
 	MirrorX bool
 	MirrorY bool
+	// 實測 2D 振鏡 + F-theta 失真正向模型（邏輯 mm → 未補償時的實體 mm，u = x / halfField、v = y / halfField）：
+	//   實體 X = x·(1 + DistKxRad·u² + DistKxCross·v²)、實體 Y = y·(1 + DistKyRad·v² + DistKyCross·u²)
+	// mmToGalvoDAC 以定點迭代求反函數 (prewarp) → 實體位置 = 指令位置；四個係數全 0 = 不補償。
+	// 不來自 markcfg7 (EzCad GALVODISTOR 仍不套用)；LASER_DISTOR_* env 可覆寫 (applyCalibEnv)。
+	DistKxRad   float64
+	DistKxCross float64
+	DistKyRad   float64
+	DistKyCross float64
+	// EnvOverrides 生效中 (或無效被忽略) 的 LASER_DISTOR_* / LASER_RED_* 覆寫，/api/status 顯示
+	EnvOverrides []string
 }
+
+// 2026-11-29 現場 110 × 110 mm 外框實測 (74d7e53c、未補償、LASER_MIRROR_X=1)：
+// 左右邊距 中線 111.5 / 上下角 109.0 mm；上下邊距 中線 112.5 / 左右角 114.0 mm；中心 20 mm 十字 ≈ 1:1。
+// 正向模型在 u, v = ±1 正好重現這四個量測值。
+const (
+	distorMeasFieldMM   = 110.0
+	distorMeasXMidMM    = 111.5
+	distorMeasXCornerMM = 109.0
+	distorMeasYMidMM    = 112.5
+	distorMeasYCornerMM = 114.0
+)
 
 func defaultGalvoCalib() GalvoCalib {
 	return GalvoCalib{
@@ -142,7 +163,43 @@ func defaultGalvoCalib() GalvoCalib {
 		RedOffsetY:   1.3,
 		RedScaleX:    1.02,
 		RedScaleY:    1.02,
+		DistKxRad:    distorMeasXMidMM/distorMeasFieldMM - 1,                       // +0.013636
+		DistKxCross:  (distorMeasXCornerMM - distorMeasXMidMM) / distorMeasFieldMM, // −0.022727
+		DistKyRad:    distorMeasYMidMM/distorMeasFieldMM - 1,                       // +0.022727
+		DistKyCross:  (distorMeasYCornerMM - distorMeasYMidMM) / distorMeasFieldMM, // +0.013636
 	}
+}
+
+func (c GalvoCalib) distorActive() bool {
+	return c.DistKxRad != 0 || c.DistKxCross != 0 || c.DistKyRad != 0 || c.DistKyCross != 0
+}
+
+// distorForward 失真正向模型：未補償指令 (x, y) mm → 實體落點 mm (單元測試 / prewarp 共用)
+func (c GalvoCalib) distorForward(x, y float64) (float64, float64) {
+	h := c.halfField()
+	u, v := x/h, y/h
+	return x * (1 + c.DistKxRad*u*u + c.DistKxCross*v*v), y * (1 + c.DistKyRad*v*v + c.DistKyCross*u*u)
+}
+
+// prewarp 失真反函數：求指令 (cx, cy) 使 distorForward(cx, cy) = (x, y)。
+// 定點迭代 (失真 < 5% → 收斂很快，110 mm 角落 < 10 次達 1e-9 mm)；中心附近幾乎不變 (Mode B 中心比例維持)。
+func (c GalvoCalib) prewarp(x, y float64) (float64, float64) {
+	if !c.distorActive() {
+		return x, y
+	}
+	h := c.halfField()
+	cx, cy := x, y
+	for i := 0; i < 30; i++ {
+		u, v := cx/h, cy/h
+		nx := x / (1 + c.DistKxRad*u*u + c.DistKxCross*v*v)
+		ny := y / (1 + c.DistKyRad*v*v + c.DistKyCross*u*u)
+		done := math.Abs(nx-cx) < 1e-9 && math.Abs(ny-cy) < 1e-9
+		cx, cy = nx, ny
+		if done {
+			break
+		}
+	}
+	return cx, cy
 }
 
 func (c GalvoCalib) halfField() float64 {
@@ -181,19 +238,22 @@ func (c GalvoCalib) axisNegate() (bool, bool) {
 	return (int(math.Round(c.Negate0)) == 1) != c.MirrorX, (int(math.Round(c.Negate1)) == 1) != c.MirrorY
 }
 
-// mmToGalvoDAC mm → 振鏡 DAC：Mode B 對稱比例 (X / Y 共用 effectiveScale) + 反向 + 紅光比例 / 偏移。
-// 實機驗證 60 × 60 mm 紅光方框為 1:1、轉角銳利 (基礎 521.457 DAC/mm、紅光 531.886 DAC/mm)。
+// galvoRawDAC mm → 振鏡 DAC (未夾限、未四捨五入)：
+//  1. prewarp：實測 2D 失真反函數 (雷射與紅光經過同一組振鏡 / 場鏡，兩者都套用)
+//  2. 紅光：× REDLIGHTSCALE / REDLIGHTSCALEY
+//  3. Mode B 對稱比例 (X / Y 共用 effectiveScale) + 反向 (GALVONEGATE XOR LASER_MIRROR_X/Y)
+//  4. 紅光：+ REDLIGHTOFFSETX / Y —— markcfg7 的硬體振鏡座標，只受 GALVONEGATE 影響；
+//     LASER_MIRROR_X/Y 只翻轉圖面座標、不翻轉偏移 (舊版先加偏移再鏡像 → MIRROR_X=1 時紅光整框右移 2 × 1.0 mm)
+//
 // GALVODISTOR / GALVOHORVER / GALVOTRAPEDISTOR 只解析顯示、不在主機端套用。
-func (c GalvoCalib) mmToGalvoDAC(xMM, yMM float64, isRedLight bool) (uint16, uint16) {
+func (c GalvoCalib) galvoRawDAC(xMM, yMM float64, isRedLight bool) (float64, float64) {
+	cx, cy := c.prewarp(xMM, yMM)
 	if isRedLight {
-		xMM = xMM*c.RedScaleX + c.RedOffsetX
-		yMM = yMM*c.RedScaleY + c.RedOffsetY
+		cx *= c.RedScaleX
+		cy *= c.RedScaleY
 	}
-	nx := xMM / c.halfField()
-	ny := yMM / c.halfField()
-
-	scaleX := c.effectiveScale()
-	scaleY := scaleX
+	h := c.halfField()
+	nx, ny := cx/h, cy/h
 	negX, negY := c.axisNegate()
 	if negX {
 		nx = -nx
@@ -201,17 +261,88 @@ func (c GalvoCalib) mmToGalvoDAC(xMM, yMM float64, isRedLight bool) (uint16, uin
 	if negY {
 		ny = -ny
 	}
-	dacX := math.Max(0, math.Min(65535, 32768.0+nx*32767.0*scaleX))
-	dacY := math.Max(0, math.Min(65535, 32768.0+ny*32767.0*scaleY))
-	return uint16(math.Round(dacX)), uint16(math.Round(dacY))
+	if isRedLight {
+		ox, oy := c.RedOffsetX/h, c.RedOffsetY/h
+		if int(math.Round(c.Negate0)) == 1 {
+			ox = -ox
+		}
+		if int(math.Round(c.Negate1)) == 1 {
+			oy = -oy
+		}
+		nx += ox
+		ny += oy
+	}
+	s := c.effectiveScale()
+	return 32768.0 + nx*32767.0*s, 32768.0 + ny*32767.0*s
+}
+
+// mmToGalvoDAC = galvoRawDAC 夾限 0..65535 + 四捨五入。
+// 實機驗證：中心 20 mm 十字 ≈ 1:1 (基礎 521.457 DAC/mm、紅光 531.886 DAC/mm)；110 mm 外框依實測失真補償。
+func (c GalvoCalib) mmToGalvoDAC(xMM, yMM float64, isRedLight bool) (uint16, uint16) {
+	dacX, dacY := c.galvoRawDAC(xMM, yMM, isRedLight)
+	return uint16(math.Round(math.Max(0, math.Min(65535, dacX)))), uint16(math.Round(math.Max(0, math.Min(65535, dacY))))
+}
+
+// LASER_DISTOR_* / LASER_RED_* env：覆寫失真係數 / 紅光比例與偏移 (在 markcfg7 之後套用，GetStatus 重讀也保留)
+const (
+	envDistorKxRad   = "LASER_DISTOR_KX_RAD"
+	envDistorKxCross = "LASER_DISTOR_KX_CROSS"
+	envDistorKyRad   = "LASER_DISTOR_KY_RAD"
+	envDistorKyCross = "LASER_DISTOR_KY_CROSS"
+	envRedOffsetX    = "LASER_RED_OFFSET_X_MM"
+	envRedOffsetY    = "LASER_RED_OFFSET_Y_MM"
+	envRedScaleX     = "LASER_RED_SCALE_X"
+	envRedScaleY     = "LASER_RED_SCALE_Y"
+)
+
+// applyCalibEnv 套用有效的覆寫；空白 = 不覆寫；無法解析或超出範圍 = 忽略並記在 EnvOverrides (「無效」)
+func applyCalibEnv(c *GalvoCalib) {
+	specs := []struct {
+		name   string
+		dst    *float64
+		lo, hi float64
+	}{
+		{envDistorKxRad, &c.DistKxRad, -0.1, 0.1},
+		{envDistorKxCross, &c.DistKxCross, -0.1, 0.1},
+		{envDistorKyRad, &c.DistKyRad, -0.1, 0.1},
+		{envDistorKyCross, &c.DistKyCross, -0.1, 0.1},
+		{envRedOffsetX, &c.RedOffsetX, -10, 10},
+		{envRedOffsetY, &c.RedOffsetY, -10, 10},
+		{envRedScaleX, &c.RedScaleX, 0.8, 1.2},
+		{envRedScaleY, &c.RedScaleY, 0.8, 1.2},
+	}
+	c.EnvOverrides = nil
+	for _, s := range specs {
+		raw := strings.TrimSpace(os.Getenv(s.name))
+		if raw == "" {
+			continue
+		}
+		v, err := strconv.ParseFloat(raw, 64)
+		if err != nil || math.IsNaN(v) || v < s.lo || v > s.hi {
+			c.EnvOverrides = append(c.EnvOverrides, fmt.Sprintf("%s=%s (無效，忽略；範圍 %g..%g)", s.name, raw, s.lo, s.hi))
+			continue
+		}
+		*s.dst = v
+		c.EnvOverrides = append(c.EnvOverrides, fmt.Sprintf("%s=%g", s.name, v))
+	}
+}
+
+// calibSummary /api/status field_size_mm 摘要 (開頭固定 "<FIELD>x<FIELD>mm")
+func calibSummary(c GalvoCalib) string {
+	dist := "2D 失真補償 關閉"
+	if c.distorActive() {
+		dist = fmt.Sprintf("2D 失真補償 啟用 Kx %+.4f/%+.4f Ky %+.4f/%+.4f", c.DistKxRad, c.DistKxCross, c.DistKyRad, c.DistKyCross)
+	}
+	return fmt.Sprintf("%gx%gmm [Aspect X:%.2f / Y:%.2f → Mode B 對稱 %.4f | %s | 紅光 ×%.3f/%.3f 偏移 %+.2f/%+.2f mm (硬體座標) | EzCad Distor:%.3f/%.3f 不套用]",
+		c.FieldSizeMM, c.FieldSizeMM, c.Aspect0, c.Aspect1, c.effectiveScale(), dist, c.RedScaleX, c.RedScaleY, c.RedOffsetX, c.RedOffsetY, c.Distor0, c.Distor1)
 }
 
 // loadMarkCfg7 與 driver_windows.go 的 readMarkCfg7 相同：檔案不存在時保留預設校正值
 func loadMarkCfg7(dir string, c *GalvoCalib, status *BoardStatus) {
 	f, err := os.Open(filepath.Join(dir, "plug", "markcfg7"))
 	if err != nil {
-		status.FieldSizeMM = "110 x 110 mm"
 		status.CfgLoaded = false
+		applyCalibEnv(c)
 		fillCalibStatus(*c, status)
 		return
 	}
@@ -249,8 +380,7 @@ func loadMarkCfg7(dir string, c *GalvoCalib, status *BoardStatus) {
 		parseVal(line, "REDLIGHTSCALEY=", &c.RedScaleY)
 	}
 	status.CfgLoaded = sc.Err() == nil
-	status.FieldSizeMM = fmt.Sprintf("%gx%gmm [Aspect X:%.2f / Y:%.2f → Mode B 對稱 %.4f | Distor:%.3f/%.3f (不套用)]",
-		c.FieldSizeMM, c.FieldSizeMM, c.Aspect0, c.Aspect1, c.effectiveScale(), c.Distor0, c.Distor1)
+	applyCalibEnv(c) // markcfg7 的 REDLIGHT* 每次重讀都會被覆寫回檔案值 → env 覆寫一律在最後套用
 	fillCalibStatus(*c, status)
 }
 
@@ -261,6 +391,11 @@ func fillCalibStatus(c GalvoCalib, status *BoardStatus) {
 	status.DacPerMMX, status.DacPerMMY = c.DACPerMM(false)
 	status.RedDacPerMMX, status.RedDacPerMMY = c.DACPerMM(true)
 	status.MirrorX, status.MirrorY = c.axisNegate()
+	status.FieldSizeMM = calibSummary(c)
+	status.DistorActive = c.distorActive()
+	status.DistorKxRad, status.DistorKxCross, status.DistorKyRad, status.DistorKyCross = c.DistKxRad, c.DistKxCross, c.DistKyRad, c.DistKyCross
+	status.RedOffsetXMM, status.RedOffsetYMM, status.RedScaleX, status.RedScaleY = c.RedOffsetX, c.RedOffsetY, c.RedScaleX, c.RedScaleY
+	status.CalibEnv = append([]string(nil), c.EnvOverrides...)
 }
 
 // ---------------------------------------------------------------------------
@@ -366,28 +501,36 @@ type previewPt struct {
 
 // sCurveBuilder 直線邊以雙餘弦 S 曲線插值 (doubleCosine)，s = 1..N：
 // 從轉角 i 加速離開、在轉角 i+1 速度降為 0，避免大尺寸方框高速撞進 90° 轉角而過衝成圓角
+// sCurveBuilder 紅光預覽邊：在邏輯 mm 空間做雙餘弦 S 曲線插值，每個點都經 at (= mmToGalvoDAC 紅光，含 2D 失真 prewarp)
+// → 外框直邊在實體上是直線 (與雕刻相同的補償)；轉角 / 端點座標與 at(轉角) 完全相同。
 type sCurveBuilder struct {
 	pts  []previewPt
-	x, y uint16
+	x, y float64 // 目前位置 (邏輯 mm)
+	at   func(x, y float64) (uint16, uint16)
 }
 
-func (b *sCurveBuilder) start(x, y uint16, dwell time.Duration) {
-	b.pts = append(b.pts, previewPt{x, y, dwell})
+func (b *sCurveBuilder) start(x, y float64, dwell time.Duration) {
+	dx, dy := b.at(x, y)
+	b.pts = append(b.pts, previewPt{dx, dy, dwell})
 	b.x, b.y = x, y
 }
 
-func (b *sCurveBuilder) edge(x, y uint16, steps int, dwell time.Duration) {
+func (b *sCurveBuilder) edge(x, y float64, steps int, dwell time.Duration) {
 	if steps < 1 {
 		steps = 1
 	}
-	x0, y0 := float64(b.x), float64(b.y)
+	x0, y0 := b.x, b.y
 	for s := 1; s <= steps; s++ {
-		t := doubleCosine(float64(s) / float64(steps))
-		p := previewPt{x: uint16(math.Round(x0 + t*(float64(x)-x0))), y: uint16(math.Round(y0 + t*(float64(y)-y0)))}
+		px, py := x, y
+		var dw time.Duration
 		if s == steps {
-			p = previewPt{x, y, dwell}
+			dw = dwell
+		} else {
+			t := doubleCosine(float64(s) / float64(steps))
+			px, py = x0+t*(x-x0), y0+t*(y-y0)
 		}
-		b.pts = append(b.pts, p)
+		dx, dy := b.at(px, py)
+		b.pts = append(b.pts, previewPt{dx, dy, dw})
 	}
 	b.x, b.y = x, y
 }
@@ -418,32 +561,23 @@ func previewLoopRect(c GalvoCalib, p PreviewRequest) []previewPt {
 		}
 		return pts
 	case "cross":
-		lx, ly := at(-hx, 0)
-		rx, ry := at(hx, 0)
-		cx, cy := at(0, 0)
-		tx, ty := at(0, hy)
-		bx, by := at(0, -hy)
 		hnx, hny := (nx+1)/2, (ny+1)/2
-		b := &sCurveBuilder{}
-		b.start(lx, ly, dwell)
-		b.edge(rx, ry, nx, dwell) // 水平線：左 → 右
-		b.edge(cx, cy, hnx, 0)
-		b.edge(tx, ty, hny, dwell) // 垂直線：上 → 下
-		b.edge(bx, by, ny, dwell)
-		b.edge(cx, cy, hny, 0)
-		b.edge(lx, ly, hnx, 0) // 回起點 (下一圈開頭停留)
+		b := &sCurveBuilder{at: at}
+		b.start(-hx, 0, dwell)
+		b.edge(hx, 0, nx, dwell) // 水平線：左 → 右
+		b.edge(0, 0, hnx, 0)
+		b.edge(0, hy, hny, dwell) // 垂直線：上 → 下
+		b.edge(0, -hy, ny, dwell)
+		b.edge(0, 0, hny, 0)
+		b.edge(-hx, 0, hnx, 0) // 回起點 (下一圈開頭停留)
 		return b.pts[:len(b.pts)-1]
 	default: // square / 矩形
-		x0, y0 := at(-hx, hy)
-		x1, y1 := at(hx, hy)
-		x2, y2 := at(hx, -hy)
-		x3, y3 := at(-hx, -hy)
-		b := &sCurveBuilder{}
-		b.start(x0, y0, dwell)
-		b.edge(x1, y1, nx, dwell)
-		b.edge(x2, y2, ny, dwell)
-		b.edge(x3, y3, nx, dwell)
-		b.edge(x0, y0, ny, 0) // 終點即下一圈起點 (下一圈開頭的停留)
+		b := &sCurveBuilder{at: at}
+		b.start(-hx, hy, dwell)
+		b.edge(hx, hy, nx, dwell)
+		b.edge(hx, -hy, ny, dwell)
+		b.edge(-hx, -hy, nx, dwell)
+		b.edge(-hx, hy, ny, 0) // 終點即下一圈起點 (下一圈開頭的停留)
 		return b.pts[:len(b.pts)-1]
 	}
 }
@@ -510,7 +644,11 @@ func markProgram(items []lmcItem, speedWord uint16) [][]uint16 {
 				}
 			}
 			b := newPath(curX, curY)
-			b.lineTo(it.x, it.y, stepsFor(curX, curY, it.x, it.y, mStep, markMaxSteps), markDwell)
+			dwell := markDwell
+			if it.pass {
+				dwell = 1 // 細分中間點：不是頂點，不停留 (避免沿線出現加深的點)
+			}
+			b.lineTo(it.x, it.y, stepsFor(curX, curY, it.x, it.y, mStep, markMaxSteps), dwell)
 			for _, p := range b.pts {
 				prog = append(prog, gotoOp(p[0], p[1]))
 			}
@@ -573,44 +711,65 @@ func shapeMarkItems(c GalvoCalib, req MarkRequest) shapeMarkParams {
 	radiusX := (req.SizeMM / 2.0) * req.ScaleX
 	radiusY := (req.SizeMM / 2.0) * req.ScaleY
 
-	var items []lmcItem
-	jump := func(x, y uint16) { items = append(items, lmcItem{x: x, y: y}) }
-	mark := func(x, y uint16) { items = append(items, lmcItem{mark: true, x: x, y: y}) }
+	b := &itemBuilder{c: c}
 	switch req.Shape {
 	case "circle":
 		segs, overburn := 144, 3
-		jump(c.mmToGalvoDAC(radiusX, 0, false))
+		b.jump(radiusX, 0)
 		for i := 1; i <= segs+overburn; i++ {
 			ang := (float64(i) / float64(segs)) * 2.0 * math.Pi
-			mark(c.mmToGalvoDAC(radiusX*math.Cos(ang), radiusY*math.Sin(ang), false))
+			b.markTo(radiusX*math.Cos(ang), radiusY*math.Sin(ang), contourSubdivMM)
 		}
 	case "cross":
-		jump(c.mmToGalvoDAC(-radiusX, 0, false))
-		mark(c.mmToGalvoDAC(radiusX, 0, false))
-		jump(c.mmToGalvoDAC(0, -radiusY, false))
-		mark(c.mmToGalvoDAC(0, radiusY, false))
+		b.jump(-radiusX, 0)
+		b.markTo(radiusX, 0, contourSubdivMM)
+		b.jump(0, -radiusY)
+		b.markTo(0, radiusY, contourSubdivMM)
 	default:
-		p0x, p0y := c.mmToGalvoDAC(-radiusX, radiusY, false)
-		jump(p0x, p0y)
-		mark(c.mmToGalvoDAC(radiusX, radiusY, false))
-		mark(c.mmToGalvoDAC(radiusX, -radiusY, false))
-		mark(c.mmToGalvoDAC(-radiusX, -radiusY, false))
-		mark(p0x, p0y)
+		b.jump(-radiusX, radiusY)
+		b.markTo(radiusX, radiusY, contourSubdivMM)
+		b.markTo(radiusX, -radiusY, contourSubdivMM)
+		b.markTo(-radiusX, -radiusY, contourSubdivMM)
+		b.markTo(-radiusX, radiusY, contourSubdivMM)
 	}
-	return shapeMarkParams{items: items, powerWord: powerWord, speedWord: req.SpeedWord}
+	return shapeMarkParams{items: b.items, powerWord: powerWord, speedWord: req.SpeedWord}
 }
 
 type lmcItem struct {
 	mark bool
+	pass bool // 細分中間點 (markProgram 不做頂點停留)
 	x, y uint16
 	poly uint16
+	// 邏輯 mm 座標 (itemBuilder 產生的項目才有；checkInField 依此檢查場範圍)
+	lx, ly  float64
+	logical bool
 }
 
-func clampScale(v float64) float64 {
-	if v < 0.7 || v > 1.3 {
-		return 1.0
+// itemBuilder 邏輯 mm → 雕刻項目。失真補償啟用時，mark 線段先在 mm 空間細分 (subdivideSegment) 再逐點 mmToGalvoDAC，
+// 讓 pre-warp 也作用在線段中段；補償關閉時直線在 DAC 空間仍是直線 → 不細分 (指令數與舊版相同)。
+type itemBuilder struct {
+	c      GalvoCalib
+	items  []lmcItem
+	lx, ly float64
+}
+
+func (b *itemBuilder) add(mark, pass bool, x, y float64) {
+	dx, dy := b.c.mmToGalvoDAC(x, y, false)
+	b.items = append(b.items, lmcItem{mark: mark, pass: pass, x: dx, y: dy, lx: x, ly: y, logical: true})
+	b.lx, b.ly = x, y
+}
+
+func (b *itemBuilder) jump(x, y float64) { b.add(false, false, x, y) }
+
+// markTo 從目前位置雕到 (x, y)：中間細分點標記 pass，終點是頂點
+func (b *itemBuilder) markTo(x, y, maxStepMM float64) {
+	if b.c.distorActive() {
+		pts := subdivideSegment(b.lx, b.ly, x, y, maxStepMM)
+		for _, p := range pts[:len(pts)-1] {
+			b.add(true, true, p[0], p[1])
+		}
 	}
-	return v
+	b.add(true, false, x, y)
 }
 
 func clampPowerSpeed(powerPct float64, speedWord uint16) (uint16, uint16) {
@@ -630,39 +789,36 @@ func clampPowerSpeed(powerPct float64, speedWord uint16) (uint16, uint16) {
 func qrMarkItems(c GalvoCalib, req QRVectorRequest, vec QRVectorResponse) []lmcItem {
 	scaleX, scaleY := clampScale(req.ScaleX), clampScale(req.ScaleY)
 	half := vec.OverallMM / 2.0
-	var items []lmcItem
+	lg := func(px, py float64) (float64, float64) { return (px - half) * scaleX, (half - py) * scaleY }
+	b := &itemBuilder{c: c}
 	// 外框：先刻 OverallMM × OverallMM (= size_mm) 1:1 邊界框 (quiet zone 在框內)，同時預熱雷射再進入左上 finder pattern
 	if !req.NoBorder && vec.OverallMM > 0 {
-		corner := func(px, py float64) (uint16, uint16) {
-			return c.mmToGalvoDAC((px-half)*scaleX, (half-py)*scaleY, false)
-		}
-		fx, fy := corner(0, 0)
-		items = append(items, lmcItem{x: fx, y: fy})
+		b.jump(lg(0, 0))
 		for _, p := range [][2]float64{{vec.OverallMM, 0}, {vec.OverallMM, vec.OverallMM}, {0, vec.OverallMM}, {0, 0}} {
-			x, y := corner(p[0], p[1])
-			items = append(items, lmcItem{mark: true, x: x, y: y})
+			x, y := lg(p[0], p[1])
+			b.markTo(x, y, contourSubdivMM)
 		}
 	}
 	for _, poly := range vec.ContoursMM {
 		if len(poly) < 3 {
 			continue
 		}
-		x0, y0 := c.mmToGalvoDAC((poly[0][0]-half)*scaleX, (half-poly[0][1])*scaleY, false)
-		items = append(items, lmcItem{x: x0, y: y0})
+		x0, y0 := lg(poly[0][0], poly[0][1])
+		b.jump(x0, y0)
 		for i := 1; i < len(poly); i++ {
-			nx, ny := c.mmToGalvoDAC((poly[i][0]-half)*scaleX, (half-poly[i][1])*scaleY, false)
-			items = append(items, lmcItem{mark: true, x: nx, y: ny})
+			x, y := lg(poly[i][0], poly[i][1])
+			b.markTo(x, y, contourSubdivMM)
 		}
-		items = append(items, lmcItem{mark: true, x: x0, y: y0})
+		b.markTo(x0, y0, contourSubdivMM)
 	}
 
 	// 填充：GenerateQRVector 已產生 X + Y 交叉 (或僅 X) 弓字形線段；每段 = jump 到起點 + mark 到終點
 	for _, seg := range vec.HatchMM {
-		ax, ay := c.mmToGalvoDAC((seg[0][0]-half)*scaleX, (half-seg[0][1])*scaleY, false)
-		bx, by := c.mmToGalvoDAC((seg[1][0]-half)*scaleX, (half-seg[1][1])*scaleY, false)
-		items = append(items, lmcItem{x: ax, y: ay}, lmcItem{mark: true, x: bx, y: by})
+		b.jump(lg(seg[0][0], seg[0][1]))
+		x, y := lg(seg[1][0], seg[1][1])
+		b.markTo(x, y, hatchSubdivMM)
 	}
-	return items
+	return b.items
 }
 
 // vectorMarkItems 與 driver_windows.go ExecuteVectorMark 相同：輪廓 + vectorHatchSegments 填充
@@ -673,34 +829,33 @@ func vectorMarkItems(c GalvoCalib, req VectorMarkRequest) ([]lmcItem, error) {
 	if req.WidthMM <= 0 || req.HeightMM <= 0 || req.WidthMM > markFieldMaxMM || req.HeightMM > markFieldMaxMM {
 		return nil, fmt.Errorf("SVG 實體尺寸超出工作區範圍 (1~%g mm)", markFieldMaxMM)
 	}
-	scaleX, scaleY := clampScale(req.ScaleX), clampScale(req.ScaleY)
-	halfW, halfH := req.WidthMM/2.0, req.HeightMM/2.0
-	var items []lmcItem
+	lg := vectorLogical(req)
+	b := &itemBuilder{c: c}
 	for _, pl := range req.Polylines {
 		if len(pl.Points) < 2 {
 			continue
 		}
-		x0, y0 := c.mmToGalvoDAC((pl.Points[0][0]-halfW)*scaleX, (halfH-pl.Points[0][1])*scaleY, false)
-		items = append(items, lmcItem{x: x0, y: y0})
+		x0, y0 := lg(pl.Points[0][0], pl.Points[0][1])
+		b.jump(x0, y0)
 		for i := 1; i < len(pl.Points); i++ {
-			nx, ny := c.mmToGalvoDAC((pl.Points[i][0]-halfW)*scaleX, (halfH-pl.Points[i][1])*scaleY, false)
-			items = append(items, lmcItem{mark: true, x: nx, y: ny})
+			x, y := lg(pl.Points[i][0], pl.Points[i][1])
+			b.markTo(x, y, contourSubdivMM)
 		}
 		if pl.Closed {
-			items = append(items, lmcItem{mark: true, x: x0, y: y0})
+			b.markTo(x0, y0, contourSubdivMM)
 		}
 	}
 
 	// 填充：vector_hatch.go 共用的 Even-Odd 掃描線（水平；CrossHatch 時再加垂直），弓字形往返
 	for _, h := range vectorHatchSegments(req) {
-		ax, ay := c.mmToGalvoDAC((h.x1-halfW)*scaleX, (halfH-h.y1)*scaleY, false)
-		bx, by := c.mmToGalvoDAC((h.x2-halfW)*scaleX, (halfH-h.y2)*scaleY, false)
-		items = append(items, lmcItem{x: ax, y: ay}, lmcItem{mark: true, x: bx, y: by})
+		b.jump(lg(h.x1, h.y1))
+		x, y := lg(h.x2, h.y2)
+		b.markTo(x, y, hatchSubdivMM)
 	}
-	if len(items) == 0 {
+	if len(b.items) == 0 {
 		return nil, fmt.Errorf("產生的雕刻指令為空")
 	}
-	return items, nil
+	return b.items, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -897,6 +1052,10 @@ func newUsbLmcDriver(ezcadDir string) *UsbLmcDriver {
 	}
 	var st BoardStatus
 	loadMarkCfg7(ezcadDir, &d.calib, &st)
+	if len(d.calib.EnvOverrides) > 0 {
+		log.Printf("[usblmc] 校正覆寫：%s", strings.Join(d.calib.EnvOverrides, "、"))
+	}
+	log.Printf("[usblmc] %s", calibSummary(d.calib))
 	d.lastX.Store(lmcCenter)
 	d.lastY.Store(lmcCenter)
 	return d
@@ -1296,13 +1455,23 @@ func (d *UsbLmcDriver) markOn(h lmcCmdr, powerWord, halfPeriod uint16, prog [][]
 	return nil
 }
 
-// checkInField 雕刻點必須落在 markcfg7 FIELDSIZE 場範圍內 (±halfField mm = 中心 ±32767 × effectiveScale DAC)；
+// checkInField 雕刻點的邏輯座標必須在 ±halfField mm (= markcfg7 FIELDSIZE / 2) 內，且 pre-warp 後的 DAC 在 0..65535 內。
+// 只檢查邏輯座標：110 mm 角落 pre-warp 後指令約 (55.41, 53.14) mm，DAC 仍在範圍內，不可因此拒絕。
 // mmToGalvoDAC 會把超出 0..65535 的值靜默夾限 → 圖形邊緣被壓扁，因此超出即整筆拒絕 (未開光)。
 func checkInField(c GalvoCalib, items []lmcItem) error {
-	lim := 32767.0*c.effectiveScale() + 1.0 // +1 = 四捨五入容差
+	lim := c.halfField() + 1e-6
+	bad := func() error {
+		return fmt.Errorf("雕刻範圍超出 %g × %g mm 場範圍 (請縮小尺寸或把 scale_x / scale_y 調回 1.0)，未開光", c.FieldSizeMM, c.FieldSizeMM)
+	}
 	for _, it := range items {
-		if math.Abs(float64(it.x)-32768.0) > lim || math.Abs(float64(it.y)-32768.0) > lim {
-			return fmt.Errorf("雕刻範圍超出 %g × %g mm 場範圍 (請縮小尺寸或把 scale_x / scale_y 調回 1.0)，未開光", c.FieldSizeMM, c.FieldSizeMM)
+		if !it.logical {
+			continue
+		}
+		if math.Abs(it.lx) > lim || math.Abs(it.ly) > lim {
+			return bad()
+		}
+		if rx, ry := c.galvoRawDAC(it.lx, it.ly, false); rx < 0 || rx > 65535 || ry < 0 || ry > 65535 {
+			return bad()
 		}
 	}
 	return nil
