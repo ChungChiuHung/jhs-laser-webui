@@ -136,15 +136,18 @@ type GalvoCalib struct {
 	EnvOverrides []string
 }
 
-// 2026-11-29 現場 110 × 110 mm 外框實測 (74d7e53c、未補償、LASER_MIRROR_X=1)：
-// 左右邊距 中線 111.5 / 上下角 109.0 mm；上下邊距 中線 112.5 / 左右角 114.0 mm；中心 20 mm 十字 ≈ 1:1。
-// 正向模型在 u, v = ±1 正好重現這四個量測值。
+// 2D 失真正向係數預設值 (110 × 110 mm，第二輪實測回推，2026-11-29)：
+//   - 第一輪 (74d7e53c、未補償)：中線 X 111.5 / Y 112.5 mm；角落讀值以「上下邊 114.0、左右邊 109.0」解讀 →
+//     live env 覆寫 Kx +0.013636/+0.022727、Ky +0.022727/−0.031818 (84ea9c57)。
+//   - 第二輪 (上述覆寫雕刻 110 mm 外框)：上下邊 109.5 mm (微凸)、左右邊 108.0 mm (肉眼為直線)、中心十字不變。
+//     覆寫模型的角落指令 = (±53.10, ±55.37) mm；本組係數重算該指令的實體落點 = 109.52 / 108.00 mm，
+//     右邊中點與角落 X 相差 < 0.01 mm (直線)，上邊中點比角落外凸 1.0 mm (= 現場「微凸」)。
+//   - 第二輪未量 Y 中線 → 假設維持 110 mm (KyRad 沿用 +0.02273)；未經第三輪實測前，外緣誤差以模型為準、非實體驗證。
 const (
-	distorMeasFieldMM   = 110.0
-	distorMeasXMidMM    = 111.5
-	distorMeasXCornerMM = 109.0
-	distorMeasYMidMM    = 112.5
-	distorMeasYCornerMM = 114.0
+	distorDefKxRad   = 0.0089
+	distorDefKxCross = 0.0226
+	distorDefKyRad   = 0.02273
+	distorDefKyCross = -0.05116
 )
 
 func defaultGalvoCalib() GalvoCalib {
@@ -163,10 +166,10 @@ func defaultGalvoCalib() GalvoCalib {
 		RedOffsetY:   1.3,
 		RedScaleX:    1.02,
 		RedScaleY:    1.02,
-		DistKxRad:    distorMeasXMidMM/distorMeasFieldMM - 1,                       // +0.013636
-		DistKxCross:  (distorMeasXCornerMM - distorMeasXMidMM) / distorMeasFieldMM, // −0.022727
-		DistKyRad:    distorMeasYMidMM/distorMeasFieldMM - 1,                       // +0.022727
-		DistKyCross:  (distorMeasYCornerMM - distorMeasYMidMM) / distorMeasFieldMM, // +0.013636
+		DistKxRad:    distorDefKxRad,
+		DistKxCross:  distorDefKxCross,
+		DistKyRad:    distorDefKyRad,
+		DistKyCross:  distorDefKyCross,
 	}
 }
 
@@ -477,20 +480,61 @@ func clampInt(v, lo, hi int) int {
 	return v
 }
 
-// previewEdgeSteps 方框 / 十字每邊雙餘弦 S 曲線步數 N = clamp(round(sizeMM × 0.7), 24, 48)
-func previewEdgeSteps(sizeMM float64) int {
-	return clampInt(int(math.Round(sizeMM*0.7)), 24, 48)
-}
+// 紅光預覽速度上限 (主機端逐點 opGotoXY，控制卡無清單 FIFO 可用 → 每個指令就是一個位置設定點)：
+// 舊版每邊固定 clamp(round(邊長 × 0.7), 24, 48) 步雙餘弦 → 110 mm 邊平均 2.29 mm / 指令、中段峰值 × 2.47 = 5.65 mm
+// (≈ 2950 DAC) / 指令；USB 2.0 HS (480 Mbps) 直接指令往返約 0.1~0.25 ms → 指令速度 > 20,000 mm/s，遠超振鏡能力，
+// 振鏡跟不上 (X / Y 鏡片慣量不同、落後量不同) → 大框邊線變形、轉角過衝勾角。雕刻 mark ≤ 64 DAC、jump ≤ 512 DAC / 指令。
+// 新版：每指令 ≤ previewMaxStepMM (≈ jump 的 512 DAC)，起步 / 煞車各 previewRampSteps 步升餘弦加減速，轉角仍 10 ms 煞車。
+const (
+	previewMaxStepMM    = 1.0  // 每個 opGotoXY 最大步距 (邏輯 mm，≈ 521 DAC ≈ 雕刻 jump 的 512 DAC 上限)
+	previewRampSteps    = 12   // 起步 / 煞車升餘弦加減速步數 (各約 6 mm)
+	previewMaxEdgeSteps = 4096 // 單邊步數上限
+	previewMinCircle    = 72   // 圓 / 橢圓最少點數
+)
 
 // previewCornerDwell 轉角 / 十字端點煞車停留時間：固定 10 ms (實機驗證)
 func previewCornerDwell(sizeMM float64) time.Duration {
 	return 10 * time.Millisecond
 }
 
-// doubleCosine 雙餘弦 S 曲線：t1 = (1 − cos(π·u)) / 2，t = (1 − cos(π·t1)) / 2，u = s / N
-func doubleCosine(u float64) float64 {
-	t1 := (1.0 - math.Cos(u*math.Pi)) / 2.0
-	return (1.0 - math.Cos(t1*math.Pi)) / 2.0
+// previewProfile 長 lengthMM 的直線邊 → 每步累積比例 t_k (k = 1..N，t_N = 1 精確)。
+// 速度權重：前 R 步升餘弦加速、定速、後 R 步升餘弦減速 (R = min(previewRampSteps, N/2))，
+// 正規化後每步 ≤ previewMaxStepMM；起點 / 終點附近步距趨近 0 (轉角前完全煞車)。
+func previewProfile(lengthMM float64) []float64 {
+	if !(lengthMM > 0) {
+		return []float64{1}
+	}
+	weights := func(n int) ([]float64, float64, float64) {
+		r := min(previewRampSteps, n/2)
+		w := make([]float64, n)
+		sum, peak := 0.0, 0.0
+		for k := range w {
+			v := 1.0
+			if r > 0 {
+				if e := math.Min((float64(k)+0.5)/float64(r), (float64(n-k)-0.5)/float64(r)); e < 1 {
+					v = (1 - math.Cos(math.Pi*e)) / 2
+				}
+			}
+			w[k] = v
+			sum += v
+			peak = math.Max(peak, v)
+		}
+		return w, sum, peak
+	}
+	n := clampInt(int(math.Ceil(lengthMM/previewMaxStepMM))+previewRampSteps, 1, previewMaxEdgeSteps)
+	w, sum, peak := weights(n)
+	for n < previewMaxEdgeSteps && lengthMM*peak/sum > previewMaxStepMM {
+		n++
+		w, sum, peak = weights(n)
+	}
+	t := make([]float64, n)
+	acc := 0.0
+	for k, v := range w {
+		acc += v
+		t[k] = acc / sum
+	}
+	t[n-1] = 1
+	return t
 }
 
 // previewPt 紅光預覽點；dwell > 0 表示轉角：在此點持續送 opGotoXY 直到經過 dwell 且至少 cornerMinRepeats 次
@@ -499,10 +543,9 @@ type previewPt struct {
 	dwell time.Duration
 }
 
-// sCurveBuilder 直線邊以雙餘弦 S 曲線插值 (doubleCosine)，s = 1..N：
-// 從轉角 i 加速離開、在轉角 i+1 速度降為 0，避免大尺寸方框高速撞進 90° 轉角而過衝成圓角
-// sCurveBuilder 紅光預覽邊：在邏輯 mm 空間做雙餘弦 S 曲線插值，每個點都經 at (= mmToGalvoDAC 紅光，含 2D 失真 prewarp)
-// → 外框直邊在實體上是直線 (與雕刻相同的補償)；轉角 / 端點座標與 at(轉角) 完全相同。
+// sCurveBuilder 紅光預覽直線邊：在邏輯 mm 空間依 previewProfile 插值 (每步 ≤ 1 mm、兩端升餘弦加減速)，
+// 每個點都經 at (= mmToGalvoDAC 紅光，含 2D 失真 prewarp) → 外框直邊在實體上是直線 (與雕刻相同的補償)；
+// 轉角 / 端點座標與 at(轉角) 完全相同。
 type sCurveBuilder struct {
 	pts  []previewPt
 	x, y float64 // 目前位置 (邏輯 mm)
@@ -515,24 +558,24 @@ func (b *sCurveBuilder) start(x, y float64, dwell time.Duration) {
 	b.x, b.y = x, y
 }
 
-func (b *sCurveBuilder) edge(x, y float64, steps int, dwell time.Duration) {
-	if steps < 1 {
-		steps = 1
-	}
+func (b *sCurveBuilder) edge(x, y float64, dwell time.Duration) {
 	x0, y0 := b.x, b.y
-	for s := 1; s <= steps; s++ {
-		px, py := x, y
+	prof := previewProfile(math.Hypot(x-x0, y-y0))
+	for k, t := range prof {
+		px, py := x0+t*(x-x0), y0+t*(y-y0)
 		var dw time.Duration
-		if s == steps {
-			dw = dwell
-		} else {
-			t := doubleCosine(float64(s) / float64(steps))
-			px, py = x0+t*(x-x0), y0+t*(y-y0)
+		if k == len(prof)-1 {
+			px, py, dw = x, y, dwell
 		}
 		dx, dy := b.at(px, py)
 		b.pts = append(b.pts, previewPt{dx, dy, dw})
 	}
 	b.x, b.y = x, y
+}
+
+// ellipsePerimeter Ramanujan 近似周長 (半軸 a, b)
+func ellipsePerimeter(a, b float64) float64 {
+	return math.Pi * (3*(a+b) - math.Sqrt((3*a+b)*(a+3*b)))
 }
 
 // previewLoop 置中正方形 / 圓 / 十字 (舊介面)：= previewLoopRect(寬 = 高 = sizeMM、偏移 0)
@@ -542,17 +585,17 @@ func previewLoop(c GalvoCalib, shape string, sizeMM float64) []previewPt {
 
 // previewLoopRect 紅光預覽一圈的點序列 (從 loop[0] 開始、回到 loop[0] 前結束，可無縫重複)。
 // 外框 = WidthMM × HeightMM、中心 (OffsetXMM, OffsetYMM)；p 應已 normalized()。
-// 方框四角 (左上 → 右上 → 右下 → 左下)：水平邊步數依寬、垂直邊步數依高 (previewEdgeSteps)，每邊雙餘弦 S 曲線，
-// 轉角 10 ms 時間煞車 → 任何長寬比都是銳利 90° 轉角。圓 → 橢圓 (半軸 = 寬 / 2、高 / 2)；十字 → 水平長 = 寬、垂直長 = 高。
+// 方框四角 (左上 → 右上 → 右下 → 左下)：每邊 previewProfile (每步 ≤ 1 mm、兩端加減速)，轉角 10 ms 時間煞車
+// → 任何尺寸 / 長寬比都是銳利 90° 轉角。圓 → 橢圓 (半軸 = 寬 / 2、高 / 2，等角速度、每步 ≤ 1 mm)；
+// 十字 → 水平長 = 寬、垂直長 = 高。
 func previewLoopRect(c GalvoCalib, p PreviewRequest) []previewPt {
 	hx, hy := p.WidthMM/2.0, p.HeightMM/2.0
 	ox, oy := p.OffsetXMM, p.OffsetYMM
 	at := func(x, y float64) (uint16, uint16) { return c.mmToGalvoDAC(ox+x, oy+y, true) }
-	nx, ny := previewEdgeSteps(p.WidthMM), previewEdgeSteps(p.HeightMM)
 	dwell := previewCornerDwell(math.Max(p.WidthMM, p.HeightMM))
 	switch p.Shape {
-	case "circle": // 圓沒有轉角：等角速度 72..96 點
-		cnt := clampInt(int(math.Round(72+(math.Max(p.WidthMM, p.HeightMM)-2)/88*24)), 72, 96)
+	case "circle": // 圓沒有轉角：等角速度，點數 ≥ 72 且每步 ≤ previewMaxStepMM
+		cnt := clampInt(int(math.Ceil(ellipsePerimeter(hx, hy)/previewMaxStepMM)), previewMinCircle, previewMaxEdgeSteps)
 		pts := make([]previewPt, 0, cnt)
 		for i := 0; i < cnt; i++ {
 			ang := float64(i) / float64(cnt) * 2.0 * math.Pi
@@ -561,23 +604,22 @@ func previewLoopRect(c GalvoCalib, p PreviewRequest) []previewPt {
 		}
 		return pts
 	case "cross":
-		hnx, hny := (nx+1)/2, (ny+1)/2
 		b := &sCurveBuilder{at: at}
 		b.start(-hx, 0, dwell)
-		b.edge(hx, 0, nx, dwell) // 水平線：左 → 右
-		b.edge(0, 0, hnx, 0)
-		b.edge(0, hy, hny, dwell) // 垂直線：上 → 下
-		b.edge(0, -hy, ny, dwell)
-		b.edge(0, 0, hny, 0)
-		b.edge(-hx, 0, hnx, 0) // 回起點 (下一圈開頭停留)
+		b.edge(hx, 0, dwell) // 水平線：左 → 右
+		b.edge(0, 0, 0)
+		b.edge(0, hy, dwell) // 垂直線：上 → 下
+		b.edge(0, -hy, dwell)
+		b.edge(0, 0, 0)
+		b.edge(-hx, 0, 0) // 回起點 (下一圈開頭停留)
 		return b.pts[:len(b.pts)-1]
 	default: // square / 矩形
 		b := &sCurveBuilder{at: at}
 		b.start(-hx, hy, dwell)
-		b.edge(hx, hy, nx, dwell)
-		b.edge(hx, -hy, ny, dwell)
-		b.edge(-hx, -hy, nx, dwell)
-		b.edge(-hx, hy, ny, 0) // 終點即下一圈起點 (下一圈開頭的停留)
+		b.edge(hx, hy, dwell)
+		b.edge(hx, -hy, dwell)
+		b.edge(-hx, -hy, dwell)
+		b.edge(-hx, hy, 0) // 終點即下一圈起點 (下一圈開頭的停留)
 		return b.pts[:len(b.pts)-1]
 	}
 }
@@ -1260,16 +1302,43 @@ func (d *UsbLmcDriver) StopPreview() error {
 	return nil
 }
 
-// previewSetup：opReset → SetControlMode(1) → opResetList → WritePort(0x0110) 紅光開
+// previewSetup：opReset → SetControlMode(1) → opResetList (紅光仍關；移到起點後才由 previewMoveTo 開紅光)
 func previewSetup(h lmcCmdr) error {
-	return runCmds(h, []uint16{opReset}, []uint16{opSetControlMode, 1}, []uint16{opResetList},
-		[]uint16{opWritePort, outPortRedLight, 0})
+	return runCmds(h, []uint16{opReset}, []uint16{opSetControlMode, 1}, []uint16{opResetList})
 }
 
-// previewFinish (best-effort)：opResetList → 平滑回中心 (0x8000, 0x8000) → SetControlMode(1)
-// → SetStandby(2000, 20, 1) → WritePort(d.outPort) 紅光關
+// previewMoveTo 紅光關 → 平滑移到 (x, y) → 煞車停留 (≥ 10 ms 且 ≥ cornerMinRepeats 次) → 紅光開 (WritePort 0x0110)。
+// 從中心 / 舊外框移到起點的過程不畫出紅色斜線，開紅光時振鏡已在起點靜止。回傳 false = 中途被中止 (紅光未開)。
+// swapping = 預覽中換外框 (紅光已開、目前位置 = 最後送出的點)；否則為預覽開始 (紅光未開、以 GetPositionXY 讀位置)。
+func (d *UsbLmcDriver) previewMoveTo(h lmcCmdr, x, y uint16, swapping bool, stop func() bool) (bool, error) {
+	curX, curY := uint16(d.lastX.Load()), uint16(d.lastY.Load())
+	if swapping {
+		if _, err := h.cmd(opWritePort, d.outPort, 0); err != nil {
+			return false, err
+		}
+	} else {
+		curX, curY = d.currentPos(h)
+	}
+	if ok, err := d.moveAlong(h, gotoPath(curX, curY, x, y), stop); err != nil || !ok {
+		return false, err
+	}
+	if err := execHold(h, x, y, previewCornerDwell(0), cornerMinRepeats); err != nil {
+		return false, err
+	}
+	if stop() {
+		return false, nil
+	}
+	if _, err := h.cmd(opWritePort, outPortRedLight, 0); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// previewFinish (best-effort)：opResetList → WritePort(d.outPort) 紅光關 → 平滑回中心 (0x8000, 0x8000)
+// → SetControlMode(1) → SetStandby(2000, 20, 1) → WritePort(d.outPort)
 func (d *UsbLmcDriver) previewFinish(h lmcCmdr) {
 	_, _ = h.cmd(opResetList)
+	_, _ = h.cmd(opWritePort, d.outPort, 0)
 	curX, curY := uint16(d.lastX.Load()), uint16(d.lastY.Load())
 	if ok, _ := d.moveAlong(h, gotoPath(curX, curY, lmcCenter, lmcCenter), nil); !ok {
 		_, _ = h.cmd(opGotoXY, lmcCenter, lmcCenter)
@@ -1309,15 +1378,13 @@ func (d *UsbLmcDriver) runPreview(h lmcCmdr, loop []previewPt) error {
 		return err
 	}
 	stop := func() bool { return d.stopFlag.Load() || time.Now().Unix() >= d.previewEndUnix.Load() }
-	curX, curY := d.currentPos(h)
-	if ok, err := d.moveAlong(h, gotoPath(curX, curY, loop[0].x, loop[0].y), stop); err != nil || !ok {
+	if ok, err := d.previewMoveTo(h, loop[0].x, loop[0].y, false, stop); err != nil || !ok {
 		return err
 	}
 	for !stop() {
 		if nl := d.pendingLoop.Swap(nil); nl != nil && len(*nl) > 0 {
-			loop = *nl
-			curX, curY := uint16(d.lastX.Load()), uint16(d.lastY.Load())
-			if ok, err := d.moveAlong(h, gotoPath(curX, curY, loop[0].x, loop[0].y), stop); err != nil || !ok {
+			loop = *nl // 換外框：紅光關 → 移到新起點 → 停穩 → 紅光開
+			if ok, err := d.previewMoveTo(h, loop[0].x, loop[0].y, true, stop); err != nil || !ok {
 				return err
 			}
 		}
@@ -1329,7 +1396,7 @@ func (d *UsbLmcDriver) runPreview(h lmcCmdr, loop []previewPt) error {
 }
 
 // StartShapePreview 紅光連續預覽：主機端逐點 opGotoXY (square / circle / cross；寬 × 高 + 中心偏移)；
-// 方框 / 十字直線邊走雙餘弦 S 曲線，轉角 / 端點以 10 ms 時間停留煞車。
+// 每個指令 ≤ 1 mm、直線邊兩端升餘弦加減速，轉角 / 端點以 10 ms 時間停留煞車；先移到起點停穩才開紅光。
 // 預覽進行中再次呼叫：延長逾時，並於下一圈換成新外框 (不中斷紅光)。
 func (d *UsbLmcDriver) StartShapePreview(req PreviewRequest) error {
 	timeoutSec := req.TimeoutSec
@@ -1337,7 +1404,7 @@ func (d *UsbLmcDriver) StartShapePreview(req PreviewRequest) error {
 		timeoutSec = 30
 	}
 	norm := req.normalized()
-	loop := previewLoopRect(d.calib, norm) // StepDelayMs 不影響步數 (N 只依邊長)
+	loop := previewLoopRect(d.calib, norm) // StepDelayMs 不影響步數 (步數只依邊長 / previewMaxStepMM)
 	d.lastPreview.Store(&norm)
 	if d.previewing.Load() {
 		d.pendingLoop.Store(&loop)
@@ -1456,7 +1523,7 @@ func (d *UsbLmcDriver) markOn(h lmcCmdr, powerWord, halfPeriod uint16, prog [][]
 }
 
 // checkInField 雕刻點的邏輯座標必須在 ±halfField mm (= markcfg7 FIELDSIZE / 2) 內，且 pre-warp 後的 DAC 在 0..65535 內。
-// 只檢查邏輯座標：110 mm 角落 pre-warp 後指令約 (55.41, 53.14) mm，DAC 仍在範圍內，不可因此拒絕。
+// 只檢查邏輯座標：110 mm 角落 pre-warp 後指令約 (53.29, 56.36) mm，DAC 仍在範圍內，不可因此拒絕。
 // mmToGalvoDAC 會把超出 0..65535 的值靜默夾限 → 圖形邊緣被壓扁，因此超出即整筆拒絕 (未開光)。
 func checkInField(c GalvoCalib, items []lmcItem) error {
 	lim := c.halfField() + 1e-6

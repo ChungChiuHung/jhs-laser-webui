@@ -273,59 +273,98 @@ func TestLMCLoadMarkCfg7(t *testing.T) {
 	}
 }
 
-func TestLMCPreviewSquareSCurveCorners(t *testing.T) {
-	c := defaultGalvoCalib()
-	for _, size := range []float64{10, 40, 90} {
-		loop := previewLoop(c, "square", size)
-		n := previewEdgeSteps(size)
-		if n < 24 || n > 48 || n != clampInt(int(math.Round(size*0.7)), 24, 48) || len(loop) != 4*n {
-			t.Fatalf("size %.0f: N=%d len=%d", size, n, len(loop))
-		}
-		half := size / 2
-		corners := 0
-		for _, cm := range [][2]float64{{-half, half}, {half, half}, {half, -half}, {-half, -half}} {
-			x, y := c.mmToGalvoDAC(cm[0], cm[1], true)
-			for _, p := range loop {
-				if p.x == x && p.y == y && p.dwell == 10*time.Millisecond {
-					corners++
+// 紅光預覽速度上限：任何尺寸每個 opGotoXY ≤ 1 mm (紅光 DAC/mm)，每邊兩端加減速 (轉角前步距 → 0)，四角 10 ms 煞車。
+// 舊版 110 mm 邊 48 步雙餘弦中段 ≈ 2950 DAC / 指令 (5.65 mm) → 振鏡跟不上、大框變形勾角。
+func TestLMCPreviewSquareBoundedSteps(t *testing.T) {
+	flat := flatCalib()
+	live := defaultGalvoCalib()
+	live.MirrorX = true
+	rdpm, _ := flat.DACPerMM(true)
+	for _, tc := range []struct {
+		c     GalvoCalib
+		bound float64
+	}{{flat, previewMaxStepMM*rdpm + 1.5}, {live, previewMaxStepMM*rdpm*1.08 + 1.5}} {
+		for _, size := range []float64{10, 40, 90, 110} {
+			loop := previewLoop(tc.c, "square", size)
+			half := size / 2
+			var cornerIdx []int
+			for i, p := range loop {
+				if p.dwell == 10*time.Millisecond {
+					cornerIdx = append(cornerIdx, i)
 				}
 			}
-		}
-		if corners != 4 {
-			t.Fatalf("size %.0f: corners with braking dwell = %d", size, corners)
-		}
-		// 雙餘弦 S 曲線：第一條邊開頭 / 結尾步距最小，中段最大 (轉角處速度 → 0)
-		step := func(i int) float64 {
-			a, b := loop[i], loop[i+1]
-			return math.Hypot(float64(b.x)-float64(a.x), float64(b.y)-float64(a.y))
-		}
-		first, mid, last := step(0), step(n/2-1), step(n-1)
-		if !(first < mid/4 && last < mid/4) {
-			t.Fatalf("size %.0f: not an S-curve: first=%.0f mid=%.0f last=%.0f", size, first, mid, last)
+			if len(cornerIdx) != 4 {
+				t.Fatalf("size %.0f: corners with braking dwell = %d", size, len(cornerIdx))
+			}
+			for i, cm := range [][2]float64{{-half, half}, {half, half}, {half, -half}, {-half, -half}} {
+				x, y := tc.c.mmToGalvoDAC(cm[0], cm[1], true)
+				if loop[cornerIdx[i]].x != x || loop[cornerIdx[i]].y != y {
+					t.Fatalf("size %.0f: corner %d = %+v, want (%d,%d)", size, i, loop[cornerIdx[i]], x, y)
+				}
+			}
+			step := func(i int) float64 {
+				a, b := loop[i], loop[(i+1)%len(loop)]
+				return math.Hypot(float64(b.x)-float64(a.x), float64(b.y)-float64(a.y))
+			}
+			peak := 0.0
+			for i := range loop {
+				peak = math.Max(peak, step(i))
+			}
+			if peak > tc.bound {
+				t.Fatalf("size %.0f: max step %.0f DAC > %.0f (≈ %.1f mm)", size, peak, tc.bound, previewMaxStepMM)
+			}
+			// 每個轉角前後一步 < 0.05 mm (加減速)，邊中段接近上限
+			for _, ci := range cornerIdx {
+				in, out := step((ci-1+len(loop))%len(loop)), step(ci)
+				if in > 0.05*rdpm || out > 0.05*rdpm {
+					t.Fatalf("size %.0f: corner %d entry/exit step %.1f / %.1f DAC (not braked)", size, ci, in, out)
+				}
+			}
+			if size >= 40 && peak < 0.9*previewMaxStepMM*rdpm {
+				t.Fatalf("size %.0f: cruise step %.0f DAC too slow", size, peak)
+			}
 		}
 	}
-	if previewCornerDwell(10) != 10*time.Millisecond || previewCornerDwell(90) != 10*time.Millisecond {
+	if previewCornerDwell(10) != 10*time.Millisecond || previewCornerDwell(110) != 10*time.Millisecond {
 		t.Fatal("corner dwell must be 10ms")
 	}
-	if math.Abs(doubleCosine(0.5)-0.5) > 1e-12 || doubleCosine(1) != 1 || math.Abs(doubleCosine(0.1)-(1-math.Cos((1-math.Cos(0.1*math.Pi))/2*math.Pi))/2) > 1e-12 {
-		t.Fatal("doubleCosine formula mismatch")
+	for _, L := range []float64{0.3, 2, 10, 55, 110, 300} {
+		prof := previewProfile(L)
+		prev := 0.0
+		for k, v := range prof {
+			if d := (v - prev) * L; d < 0 || d > previewMaxStepMM+1e-9 {
+				t.Fatalf("L=%.1f step %d = %.4f mm", L, k, d)
+			}
+			prev = v
+		}
+		if prof[len(prof)-1] != 1 {
+			t.Fatalf("L=%.1f profile must end exactly at 1", L)
+		}
 	}
-	for _, shape := range []string{"circle", "cross"} {
-		l := previewLoop(c, shape, 20)
-		if shape == "circle" && (len(l) < 72 || len(l) > 96) {
-			t.Fatalf("circle points = %d", len(l))
+	if n := len(previewProfile(110)); n < 110 || n > 110+2*previewRampSteps {
+		t.Fatalf("110 mm edge steps = %d", n)
+	}
+	for _, size := range []float64{20, 110} {
+		l := previewLoop(live, "circle", size)
+		if len(l) < previewMinCircle || len(l) < int(math.Pi*size/previewMaxStepMM) {
+			t.Fatalf("circle %.0f points = %d", size, len(l))
 		}
-		if shape == "cross" {
-			ends := 0
-			for _, p := range l {
-				if p.dwell > 0 {
-					ends++
-				}
-			}
-			if ends != 4 {
-				t.Fatalf("cross endpoints with dwell = %d, want 4", ends)
+		for i := range l {
+			a, b := l[i], l[(i+1)%len(l)]
+			if math.Hypot(float64(b.x)-float64(a.x), float64(b.y)-float64(a.y)) > previewMaxStepMM*rdpm*1.08+1.5 {
+				t.Fatalf("circle %.0f step %d too large", size, i)
 			}
 		}
+	}
+	l := previewLoop(live, "cross", 110)
+	ends := 0
+	for _, p := range l {
+		if p.dwell > 0 {
+			ends++
+		}
+	}
+	if ends != 4 {
+		t.Fatalf("cross endpoints with dwell = %d, want 4", ends)
 	}
 }
 
@@ -369,8 +408,13 @@ func TestLMCPreviewSetupFinishNoEmission(t *testing.T) {
 	}
 	d.previewFinish(r)
 	ops := r.opcodes()
-	if !hasPrefix(ops, opReset, opSetControlMode, opResetList, opWritePort) || r.ops[3][1] != outPortRedLight {
+	if !hasPrefix(ops, opReset, opSetControlMode, opResetList) {
 		t.Fatalf("preview setup = %04X", ops)
+	}
+	for _, op := range r.ops {
+		if op[0] == opWritePort && op[1] == outPortRedLight {
+			t.Fatal("timed-out preview must never switch the red light on")
+		}
 	}
 	for _, op := range ops {
 		if op == opEnableLaser || op == opLaserSignalOn || op == opIPGOpenMO {
@@ -856,8 +900,8 @@ func TestLMCPreviewRectAsymmetricSpansAndOffset(t *testing.T) {
 	c := flatCalib()
 	p := PreviewRequest{Shape: "square", WidthMM: 80, HeightMM: 40, OffsetXMM: 5, OffsetYMM: -3}.normalized()
 	loop := previewLoopRect(c, p)
-	nx, ny := previewEdgeSteps(80), previewEdgeSteps(40)
-	if nx != 48 || ny != 28 || len(loop) != 2*nx+2*ny {
+	nx, ny := len(previewProfile(80)), len(previewProfile(40))
+	if nx <= ny || len(loop) != 2*nx+2*ny {
 		t.Fatalf("edge steps nx=%d ny=%d len=%d", nx, ny, len(loop))
 	}
 	var corners [][2]uint16
@@ -886,16 +930,16 @@ func TestLMCPreviewRectAsymmetricSpansAndOffset(t *testing.T) {
 	if !near(cx, (5*1.02+1.0)*dpm, 2) || !near(cy, (-3*1.02+1.3)*dpm, 2) {
 		t.Fatalf("centre offset DAC = (%.0f, %.0f), want (%.0f, %.0f)", cx, cy, (5*1.02+1.0)*dpm, (-3*1.02+1.3)*dpm)
 	}
-	// 每條邊仍是雙餘弦 S 曲線 (轉角處步距最小)：第一條水平邊、第一條垂直邊
+	// 每條邊兩端加減速 (轉角處步距最小)：第一條水平邊、第一條垂直邊
 	step := func(i int) float64 {
 		a, b := loop[i], loop[i+1]
 		return math.Hypot(float64(b.x)-float64(a.x), float64(b.y)-float64(a.y))
 	}
 	if !(step(0) < step(nx/2-1)/4 && step(nx-1) < step(nx/2-1)/4) {
-		t.Fatal("horizontal edge is not an S-curve")
+		t.Fatal("horizontal edge has no ramp")
 	}
 	if !(step(nx) < step(nx+ny/2-1)/4 && step(nx+ny-1) < step(nx+ny/2-1)/4) {
-		t.Fatal("vertical edge is not an S-curve")
+		t.Fatal("vertical edge has no ramp")
 	}
 	// 圓 → 橢圓、十字 → 寬 / 高各自長度
 	for _, shape := range []string{"circle", "cross"} {
@@ -947,6 +991,56 @@ func TestLMCPreviewSwapsFrameWhileRunning(t *testing.T) {
 	}
 	if d.pendingLoop.Load() != nil {
 		t.Fatal("pending frame must be consumed")
+	}
+	// 紅光：開 (舊框起點) → 換框前關 → 新框起點停穩後再開
+	var ports []uint16
+	for _, op := range r.ops {
+		if op[0] == opWritePort {
+			ports = append(ports, op[1])
+		}
+	}
+	if len(ports) != 3 || ports[0] != outPortRedLight || ports[1] != outPortIdle || ports[2] != outPortRedLight {
+		t.Fatalf("red-light port sequence during swap = %04X", ports)
+	}
+}
+
+// 紅光只在振鏡停在外框起點後才開 (中心 → 起點不畫斜線)；結束時先關紅光再回中心
+func TestLMCPreviewRedOnlyAtStart(t *testing.T) {
+	d := newUsbLmcDriver("")
+	d.calib.MirrorX = true
+	d.previewEndUnix.Store(time.Now().Add(10 * time.Second).Unix())
+	loop := previewLoop(d.calib, "square", 110)
+	r := &stopOnPos{recorder: recorder{t: t}, d: d, at: [2]uint16{loop[len(loop)/2].x, loop[len(loop)/2].y}}
+	if err := d.runPreview(r, loop); err != nil {
+		t.Fatal(err)
+	}
+	d.previewFinish(r)
+	iOn, iOff := -1, -1
+	for i, op := range r.ops {
+		if op[0] != opWritePort {
+			continue
+		}
+		if op[1] == outPortRedLight && iOn < 0 {
+			iOn = i
+		} else if op[1] == outPortIdle && iOn >= 0 && iOff < 0 {
+			iOff = i
+		}
+	}
+	if iOn < cornerMinRepeats || iOff < iOn {
+		t.Fatalf("red on at %d, off at %d", iOn, iOff)
+	}
+	for k := 1; k <= cornerMinRepeats; k++ { // 開紅光前：已在 loop[0] 停留 ≥ cornerMinRepeats 次
+		if op := r.ops[iOn-k]; op[0] != opGotoXY || op[1] != loop[0].x || op[2] != loop[0].y {
+			t.Fatalf("op %d before red-on = %v, want hold at start %+v", iOn-k, op, loop[0])
+		}
+	}
+	if r.ops[iOff-1][0] != opResetList {
+		t.Fatalf("red must switch off before returning to centre: %v", r.ops[iOff-1])
+	}
+	for _, op := range r.ops[iOff:] {
+		if op[0] == opWritePort && op[1] == outPortRedLight {
+			t.Fatal("red light re-enabled after finish")
+		}
 	}
 }
 
@@ -1086,22 +1180,30 @@ func physFromDAC(c GalvoCalib, dx, dy uint16) (float64, float64) {
 	return c.distorForward(nx*h, ny*h)
 }
 
-// 預設係數 = 實測正向模型：未補償 (線性) 指令的 110 mm 外框經模型後正好是現場量到的 111.5 / 109 / 112.5 / 114 mm
+// 預設係數 = 第二輪回推的正向模型：以 live 覆寫係數 (第二輪雕刻時) 的 prewarp 指令代入，重現現場量測
+// 上下邊 109.5 mm、左右邊 108.0 mm (直線)、上邊中點比角落外凸 ≈ 1.0 mm
 func TestDistorDefaultsReproduceShopFloor(t *testing.T) {
 	c := defaultGalvoCalib()
-	if !c.distorActive() {
-		t.Fatal("2D distortion compensation must be on by default")
+	if !c.distorActive() || c.DistKxRad != 0.0089 || c.DistKxCross != 0.0226 || c.DistKyRad != 0.02273 || c.DistKyCross != -0.05116 {
+		t.Fatalf("default coefficients %+v", c)
 	}
-	xm, _ := c.distorForward(55, 0)
-	xc, yc := c.distorForward(55, 55)
-	_, ym := c.distorForward(0, 55)
-	for _, v := range []struct {
-		name      string
-		got, want float64
-	}{{"X mid", 2 * xm, 111.5}, {"X corner", 2 * xc, 109.0}, {"Y mid", 2 * ym, 112.5}, {"Y corner", 2 * yc, 114.0}} {
-		if !near(v.got, v.want, 1e-9) {
-			t.Fatalf("%s = %.6f, shop floor %.1f", v.name, v.got, v.want)
-		}
+	round2 := c
+	round2.DistKxRad, round2.DistKxCross, round2.DistKyRad, round2.DistKyCross = 0.01363636, 0.02272727, 0.02272727, -0.03181818
+	cx, cy := round2.prewarp(55, 55)
+	if !near(2*cx, 106.20, 0.02) || !near(2*cy, 110.73, 0.02) {
+		t.Fatalf("round-2 corner command = (%.3f, %.3f) mm", 2*cx, 2*cy)
+	}
+	px, py := c.distorForward(cx, cy)
+	if !near(2*px, 109.5, 0.05) || !near(2*py, 108.0, 0.05) {
+		t.Fatalf("model of round-2 frame: top/bottom %.3f (109.5), left/right %.3f (108.0)", 2*px, 2*py)
+	}
+	rx, _ := c.distorForward(round2.prewarp(55, 0))
+	if !near(rx, px, 0.02) {
+		t.Fatalf("round-2 right edge must be straight: mid %.3f vs corner %.3f", rx, px)
+	}
+	_, ty := c.distorForward(round2.prewarp(0, 55))
+	if !near(ty-py, 1.0, 0.05) {
+		t.Fatalf("round-2 top edge bulge = %.3f mm, want ≈ 1.0 (微凸)", ty-py)
 	}
 }
 
@@ -1176,14 +1278,15 @@ func TestDistorSubdivided110FrameBowsCompensating(t *testing.T) {
 			t.Fatalf("item %d (%g, %g): pass=%v, corner=%v", i, b.lx, b.ly, b.pass, corner)
 		}
 	}
+	// 預設模型：上 / 下邊角落 Y 外擴、中點內收 (抵消外凸)；左 / 右邊中點 X 比角落大 (角落 X 放大較多)
 	off := func(v uint16) float64 { return math.Abs(float64(v) - 32768) }
 	topMid, topCorner := find(0, 55), find(55, 55)
-	if !(off(topMid.y) > off(topCorner.y)) {
-		t.Fatalf("top edge: mid |y| %.0f must exceed corner |y| %.0f DAC", off(topMid.y), off(topCorner.y))
+	if !(off(topMid.y) < off(topCorner.y)) {
+		t.Fatalf("top edge: mid |y| %.0f must be below corner |y| %.0f DAC", off(topMid.y), off(topCorner.y))
 	}
 	rightMid := find(55, 0)
-	if !(off(rightMid.x) < off(topCorner.x)) {
-		t.Fatalf("right edge: mid |x| %.0f must be below corner |x| %.0f DAC", off(rightMid.x), off(topCorner.x))
+	if !(off(rightMid.x) > off(topCorner.x)) {
+		t.Fatalf("right edge: mid |x| %.0f must exceed corner |x| %.0f DAC", off(rightMid.x), off(topCorner.x))
 	}
 	for _, it := range items { // 實體：上 / 下邊 y = ±55、左 / 右邊 x = ±55 (直線)
 		px, py := physFromDAC(c, it.x, it.y)
